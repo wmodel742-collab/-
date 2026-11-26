@@ -21,6 +21,41 @@ class TicketCB:
     DETAILS = "tkt:det:"
     SKIP = "tkt:skip:"
     WEEKDAY = "tkt:wd:"
+    SLOT = "tkt:slot:"
+
+
+def slot_mode_keyboard(*, show_back: bool = True) -> InlineKeyboardMarkup:
+    """Согласованный перенос vs ищем замену / время неизвестно."""
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="✅ Уже согласовано — выбрать время",
+                callback_data=f"{TicketCB.SLOT}agreed",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🔎 Ищем замену (время неизвестно)",
+                callback_data=f"{TicketCB.SLOT}search",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="💬 Предложить перенос позже",
+                callback_data=f"{TicketCB.SLOT}later",
+            )
+        ],
+    ]
+    nav: list[InlineKeyboardButton] = []
+    if show_back:
+        nav.append(
+            InlineKeyboardButton(text="◀️ Назад", callback_data=f"{TicketCB.NAV}back")
+        )
+    nav.append(
+        InlineKeyboardButton(text="❌ Отмена", callback_data=f"{TicketCB.NAV}cancel")
+    )
+    rows.append(nav)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def cancel_back_keyboard(*, show_back: bool = True) -> InlineKeyboardMarkup:

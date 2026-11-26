@@ -32,6 +32,7 @@ from bot.keyboards.mass import (
     mass_initiator_keyboard,
     mass_preview_keyboard,
     mass_required_action_keyboard,
+    mass_slot_mode_keyboard,
     mass_student_comment_keyboard,
     mass_ticket_card_keyboard,
     subtask_card_keyboard,
@@ -62,6 +63,7 @@ class CreateMassFSM(StatesGroup):
     student_name = State()
     student_id = State()
     lesson_datetime = State()
+    slot_mode = State()
     desired_new_datetime = State()
     required_action = State()
     student_comment = State()
@@ -73,19 +75,18 @@ class CommentSubtaskFSM(StatesGroup):
     waiting_text = State()
 
 
+# Комментарии шапки/ученика — позже с карточки; действие выбирается режимом слота.
 HEADER_STEPS = (
     "teacher",
     "reason",
     "absence_period",
     "initiator",
-    "comment",
 )
 STUDENT_STEPS = (
     "student_name",
     "lesson_datetime",
+    "slot_mode",
     "desired_new_datetime",
-    "required_action",
-    "student_comment",
     "after_student",
 )
 
@@ -97,6 +98,7 @@ STEP_TO_STATE: dict[str, State] = {
     "comment": CreateMassFSM.comment,
     "student_name": CreateMassFSM.student_name,
     "lesson_datetime": CreateMassFSM.lesson_datetime,
+    "slot_mode": CreateMassFSM.slot_mode,
     "desired_new_datetime": CreateMassFSM.desired_new_datetime,
     "required_action": CreateMassFSM.required_action,
     "student_comment": CreateMassFSM.student_comment,
@@ -152,6 +154,10 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
             f"Ученик #{n}. Комментарий (или «Пропустить»):",
             mass_student_comment_keyboard(),
         ),
+        "slot_mode": (
+            f"Ученик #{n}. Новое время уже известно?",
+            mass_slot_mode_keyboard(),
+        ),
     }
 
     if step == "after_student":
@@ -182,11 +188,22 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
             ),
         )
         return
+    if step == "slot_mode":
+        text, markup = prompts["slot_mode"]
+        await message.answer(
+            f"{text}\n"
+            "• <b>Согласовано</b> — уже договорились с учеником\n"
+            "• <b>Ищем замену</b> — отмена есть, новое время пока нет\n"
+            "• <b>Позже</b> — предложим перенос, когда найдём слот",
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
     if step == "desired_new_datetime":
         await state.update_data(dtp_field="mdn", dtp_pending_date=None)
         await message.answer(
-            f"Ученик #{n}. Выберите <b>желаемую новую дату</b>\n"
-            "(или «Ввести текстом» / «—» если неизвестно):",
+            f"Ученик #{n}. Выберите <b>согласованную новую дату</b>\n"
+            "(потом время; или «Ввести текстом»):",
             parse_mode="HTML",
             reply_markup=date_calendar_keyboard(
                 "mdn", today.year, today.month, nav_prefix=MassCB.NAV
@@ -207,8 +224,21 @@ async def _goto_next_header(message: Message, state: FSMContext, after: str) -> 
 
 
 async def _goto_next_student(message: Message, state: FSMContext, after: str) -> None:
-    idx = STUDENT_STEPS.index(after)
-    await _prompt_step(message, state, STUDENT_STEPS[idx + 1])
+    data = await state.get_data()
+    steps = list(STUDENT_STEPS)
+    if (
+        after == "slot_mode"
+        and data.get("draft_student", {}).get("slot_mode") in {"search", "later"}
+    ):
+        await _commit_draft_student(state)
+        await _prompt_step(message, state, "after_student")
+        return
+    if after == "desired_new_datetime":
+        await _commit_draft_student(state)
+        await _prompt_step(message, state, "after_student")
+        return
+    idx = steps.index(after)
+    await _prompt_step(message, state, steps[idx + 1])
 
 
 async def _commit_draft_student(state: FSMContext) -> int:
@@ -218,6 +248,11 @@ async def _commit_draft_student(state: FSMContext) -> int:
     students = list(data.get("students") or [])
     if draft.get("student_name"):
         draft.setdefault("student_external_id", "")
+        draft.setdefault("desired_new_datetime", "")
+        draft.setdefault("comment", "")
+        draft.setdefault(
+            "required_action", MassSubtaskAction.PROPOSE_TRANSFER.value
+        )
         students.append(draft)
     await state.update_data(students=students, draft_student={})
     return len(students)
@@ -236,7 +271,9 @@ async def start_mass(
         await message.answer("Массовый перенос доступен кураторам и администратору.")
         return
     await state.clear()
-    await state.update_data(students=[], draft_student={}, current_step="teacher")
+    await state.update_data(
+        students=[], draft_student={}, comment="", current_step="teacher"
+    )
     await _prompt_step(message, state, "teacher")
 
 
@@ -288,15 +325,23 @@ async def mass_back(callback: CallbackQuery, state: FSMContext) -> None:
             # вернуться к меню после последнего ученика
             await _prompt_step(callback.message, state, "after_student")
         else:
-            await _prompt_step(callback.message, state, "comment")
+            await _prompt_step(callback.message, state, "initiator")
         return
 
     if current in STUDENT_STEPS:
-        idx = STUDENT_STEPS.index(current)
+        steps = list(STUDENT_STEPS)
+        draft = data.get("draft_student") or {}
+        if (
+            current == "desired_new_datetime"
+            or draft.get("slot_mode") in {"search", "later"}
+        ):
+            # при пропуске нового времени «Назад» с after не сюда
+            pass
+        idx = steps.index(current)
         if idx == 0:
-            await _prompt_step(callback.message, state, "comment")
+            await _prompt_step(callback.message, state, "initiator")
         else:
-            await _prompt_step(callback.message, state, STUDENT_STEPS[idx - 1])
+            await _prompt_step(callback.message, state, steps[idx - 1])
         return
 
     if current == "preview":
@@ -530,6 +575,29 @@ async def mass_lesson_dt(message: Message, state: FSMContext) -> None:
     draft["lesson_datetime"] = value
     await state.update_data(draft_student=draft)
     await _goto_next_student(message, state, "lesson_datetime")
+
+
+@router.callback_query(CreateMassFSM.slot_mode, F.data.startswith(MassCB.SLOT))
+async def mass_slot_mode(callback: CallbackQuery, state: FSMContext) -> None:
+    mode = (callback.data or "").removeprefix(MassCB.SLOT)
+    if mode not in {"agreed", "search", "later"}:
+        await callback.answer("Неизвестный вариант", show_alert=True)
+        return
+    data = await state.get_data()
+    draft = dict(data.get("draft_student") or {})
+    draft["slot_mode"] = mode
+    if mode == "search":
+        draft["desired_new_datetime"] = ""
+        draft["required_action"] = MassSubtaskAction.TEMP_REPLACEMENT.value
+    elif mode == "later":
+        draft["desired_new_datetime"] = ""
+        draft["required_action"] = MassSubtaskAction.PROPOSE_TRANSFER.value
+    else:
+        draft["required_action"] = MassSubtaskAction.PROPOSE_TRANSFER.value
+    await state.update_data(draft_student=draft)
+    await callback.answer()
+    if callback.message:
+        await _goto_next_student(callback.message, state, "slot_mode")
 
 
 @router.message(CreateMassFSM.desired_new_datetime)

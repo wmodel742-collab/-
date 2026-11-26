@@ -21,6 +21,7 @@ from bot.services.tickets import (
     can_view_ticket,
     change_ticket_status,
     create_ticket,
+    format_transfer_summary,
     get_ticket_by_number,
     list_active_tickets,
     list_tickets_by_creator,
@@ -74,6 +75,19 @@ def test_create_one_time_ticket(session: Session, curator_user: User):
     assert ticket.assignee_id == curator_user.id
     assert len(ticket.history) == 1
     assert ticket.history[0].new_status == TicketStatus.NOT_PROCESSED
+
+
+def test_create_one_time_without_new_datetime(session: Session, curator_user: User):
+    """Ищем замену: новое время ещё неизвестно."""
+    ticket = create_ticket(
+        session,
+        creator=curator_user,
+        **_one_time_kwargs(new_datetime=None),
+    )
+    session.commit()
+    assert ticket.original_datetime == "20.11.2026 14:00"
+    assert ticket.new_datetime is None
+    assert "ищем" in format_transfer_summary(ticket)
 
 
 def test_create_permanent_ticket(session: Session, senior_user: User, curator_user: User):

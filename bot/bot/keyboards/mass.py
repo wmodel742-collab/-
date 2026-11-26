@@ -21,11 +21,46 @@ class MassCB:
     INIT = "mass:init:"
     SKIP = "mass:skip:"
     ACTION = "mass:act:"
+    SLOT = "mass:slot:"
     STUDENT = "mass:stu:"
     PREVIEW = "mass:prev:"
     OPEN_SUB = "mass:sub:"
     SUB_ACTION = "mass:sact:"
     BACK_TICKET = "mass:btkt:"
+
+
+def mass_slot_mode_keyboard(*, show_back: bool = True) -> InlineKeyboardMarkup:
+    """Согласовано / ищем замену / предложить позже — без лишних шагов."""
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="✅ Уже согласовано — выбрать время",
+                callback_data=f"{MassCB.SLOT}agreed",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🔎 Ищем замену (время неизвестно)",
+                callback_data=f"{MassCB.SLOT}search",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="💬 Предложить перенос позже",
+                callback_data=f"{MassCB.SLOT}later",
+            )
+        ],
+    ]
+    nav: list[InlineKeyboardButton] = []
+    if show_back:
+        nav.append(
+            InlineKeyboardButton(text="◀️ Назад", callback_data=f"{MassCB.NAV}back")
+        )
+    nav.append(
+        InlineKeyboardButton(text="❌ Отмена", callback_data=f"{MassCB.NAV}cancel")
+    )
+    rows.append(nav)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def mass_cancel_back_keyboard(*, show_back: bool = True) -> InlineKeyboardMarkup:
