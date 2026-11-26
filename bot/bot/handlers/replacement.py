@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 from aiogram import F, Router
+from aiogram.filters import BaseFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
@@ -14,6 +17,7 @@ from bot.db.models import (
     User,
     UserRole,
 )
+from bot.keyboards.datetime_pick import DatePickCB, date_calendar_keyboard
 from bot.keyboards.menus import main_menu_keyboard
 from bot.keyboards.replacement import (
     ReplCB,
@@ -44,6 +48,7 @@ from bot.services.replacement import (
 from bot.services.tickets import can_manage_ticket, can_view_ticket, get_ticket_by_id, parse_date_ru
 
 router = Router(name="replacement")
+_REPL_NAV = ReplCB.NAV
 
 
 class CreateReplacementFSM(StatesGroup):
@@ -132,14 +137,6 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
             "Введите <b>ФИО преподавателя</b>:",
             repl_cancel_back_keyboard(show_back=True),
         ),
-        "absence_start": (
-            f"Укажите <b>{date_label}</b> (ДД.ММ.ГГГГ):",
-            repl_cancel_back_keyboard(show_back=True),
-        ),
-        "return_date": (
-            "Укажите <b>дату возвращения</b> (ДД.ММ.ГГГГ):",
-            repl_cancel_back_keyboard(show_back=True),
-        ),
         "comment": (
             "Комментарий к заявке (или «Пропустить»):",
             repl_comment_keyboard(),
@@ -176,6 +173,34 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
         text = format_replacement_preview(data)
         await message.answer(
             text, parse_mode="HTML", reply_markup=repl_preview_keyboard()
+        )
+        return
+
+    today = date.today()
+    if step == "absence_start":
+        await message.answer(
+            f"Выберите <b>{date_label}</b> в календаре:",
+            parse_mode="HTML",
+            reply_markup=date_calendar_keyboard(
+                "abs",
+                today.year,
+                today.month,
+                with_time_later=False,
+                nav_prefix=_REPL_NAV,
+            ),
+        )
+        return
+    if step == "return_date":
+        await message.answer(
+            "Выберите <b>дату возвращения</b> в календаре:",
+            parse_mode="HTML",
+            reply_markup=date_calendar_keyboard(
+                "ret",
+                today.year,
+                today.month,
+                with_time_later=False,
+                nav_prefix=_REPL_NAV,
+            ),
         )
         return
 
@@ -360,6 +385,104 @@ async def repl_teacher(message: Message, state: FSMContext) -> None:
         return
     await state.update_data(teacher_name=value)
     await _goto_next_header(message, state, "teacher")
+
+
+_REPL_DTP_FIELDS = frozenset({"abs", "ret"})
+
+
+def _parse_dtp(data: str, prefix: str) -> tuple[str, str] | None:
+    if not data.startswith(prefix):
+        return None
+    rest = data[len(prefix) :]
+    field, sep, value = rest.partition(":")
+    if not sep or not field:
+        return None
+    return field, value
+
+
+class _ReplDtpFilter(BaseFilter):
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+
+    async def __call__(self, callback: CallbackQuery) -> bool | dict:
+        raw = callback.data or ""
+        if self.prefix == DatePickCB.MANUAL:
+            field = raw.removeprefix(DatePickCB.MANUAL)
+            if field not in _REPL_DTP_FIELDS:
+                return False
+            return {"dtp_field": field, "dtp_value": ""}
+        parsed = _parse_dtp(raw, self.prefix)
+        if not parsed or parsed[0] not in _REPL_DTP_FIELDS:
+            return False
+        return {"dtp_field": parsed[0], "dtp_value": parsed[1]}
+
+
+@router.callback_query(_ReplDtpFilter(DatePickCB.MONTH))
+async def repl_dtp_month(
+    callback: CallbackQuery, dtp_field: str, dtp_value: str
+) -> None:
+    if not callback.message:
+        await callback.answer()
+        return
+    try:
+        year_s, month_s = dtp_value.split("-", 1)
+        year, month = int(year_s), int(month_s)
+    except ValueError:
+        await callback.answer("Некорректный месяц", show_alert=True)
+        return
+    await callback.answer()
+    await callback.message.edit_reply_markup(
+        reply_markup=date_calendar_keyboard(
+            dtp_field,
+            year,
+            month,
+            with_time_later=False,
+            nav_prefix=_REPL_NAV,
+        )
+    )
+
+
+@router.callback_query(_ReplDtpFilter(DatePickCB.DAY))
+async def repl_dtp_day(
+    callback: CallbackQuery,
+    state: FSMContext,
+    dtp_field: str,
+    dtp_value: str,
+) -> None:
+    if not callback.message:
+        await callback.answer()
+        return
+    try:
+        picked = date.fromisoformat(dtp_value)
+    except ValueError:
+        await callback.answer("Некорректная дата", show_alert=True)
+        return
+    value = picked.strftime("%d.%m.%Y")
+    if dtp_field == "abs":
+        await state.update_data(absence_start_date=value)
+        step = "absence_start"
+    else:
+        await state.update_data(return_date=value)
+        step = "return_date"
+    await callback.answer(value)
+    await _goto_next_header(callback.message, state, step)
+
+
+@router.callback_query(_ReplDtpFilter(DatePickCB.MANUAL))
+async def repl_dtp_manual(
+    callback: CallbackQuery, dtp_field: str, dtp_value: str
+) -> None:
+    _ = dtp_value
+    text = (
+        "Введите дату текстом (ДД.ММ.ГГГГ):"
+        if dtp_field in _REPL_DTP_FIELDS
+        else "Введите значение текстом:"
+    )
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            text, reply_markup=repl_cancel_back_keyboard(show_back=True)
+        )
 
 
 @router.message(CreateReplacementFSM.absence_start)

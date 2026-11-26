@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 from aiogram import F, Router
+from aiogram.filters import BaseFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
@@ -16,6 +19,12 @@ from bot.db.models import (
     TicketType,
     User,
     UserRole,
+)
+from bot.keyboards.datetime_pick import (
+    DatePickCB,
+    date_calendar_keyboard,
+    lesson_time_only_keyboard,
+    time_keyboard,
 )
 from bot.keyboards.mass import mass_ticket_card_keyboard
 from bot.keyboards.menus import main_menu_keyboard
@@ -153,15 +162,6 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
             "Введите <b>ФИО ученика</b>:",
             cancel_back_keyboard(show_back=True),
         ),
-        "original_datetime": (
-            "Введите <b>исходное</b> время занятия\n"
-            "(например: 20.11.2026 14:00 или «чт 14:00»):",
-            cancel_back_keyboard(show_back=True),
-        ),
-        "new_datetime": (
-            "Введите <b>новое</b> время занятия:",
-            cancel_back_keyboard(show_back=True),
-        ),
         "current_weekday": (
             "Выберите <b>текущий</b> день недели:",
             weekday_keyboard(field="current"),
@@ -169,18 +169,6 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
         "new_weekday": (
             "Выберите <b>новый</b> день недели:",
             weekday_keyboard(field="new"),
-        ),
-        "lesson_time": (
-            "Введите <b>время</b> занятия (например 14:00):",
-            cancel_back_keyboard(show_back=True),
-        ),
-        "schedule_start_date": (
-            "Дата <b>начала нового расписания</b> (ДД.ММ.ГГГГ):",
-            cancel_back_keyboard(show_back=True),
-        ),
-        "nearest_lesson_date": (
-            "Дата <b>ближайшего затронутого занятия</b> (ДД.ММ.ГГГГ):",
-            cancel_back_keyboard(show_back=True),
         ),
         "initiator": (
             "Кто <b>инициатор</b> переноса?",
@@ -208,6 +196,55 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
         await message.answer(
             "Выберите тип переноса:",
             reply_markup=transfer_type_keyboard(),
+        )
+        return
+
+    # Дата/время через календарь (для срочных уведомлений «урок близко»)
+    today = date.today()
+    if step == "original_datetime":
+        await state.update_data(dtp_field="orig", dtp_pending_date=None)
+        await message.answer(
+            "Выберите <b>дату исходного</b> занятия в календаре\n"
+            "(потом выберете время):",
+            parse_mode="HTML",
+            reply_markup=date_calendar_keyboard("orig", today.year, today.month),
+        )
+        return
+    if step == "new_datetime":
+        await state.update_data(dtp_field="newdt", dtp_pending_date=None)
+        await message.answer(
+            "Выберите <b>новую дату</b> занятия в календаре\n"
+            "(потом выберете время):",
+            parse_mode="HTML",
+            reply_markup=date_calendar_keyboard("newdt", today.year, today.month),
+        )
+        return
+    if step == "lesson_time":
+        await state.update_data(dtp_field="lessont")
+        await message.answer(
+            "Выберите <b>время</b> занятия:",
+            parse_mode="HTML",
+            reply_markup=lesson_time_only_keyboard(),
+        )
+        return
+    if step == "schedule_start_date":
+        await state.update_data(dtp_field="ssd", dtp_pending_date=None)
+        await message.answer(
+            "Выберите <b>дату начала нового расписания</b>:",
+            parse_mode="HTML",
+            reply_markup=date_calendar_keyboard(
+                "ssd", today.year, today.month, with_time_later=False
+            ),
+        )
+        return
+    if step == "nearest_lesson_date":
+        await state.update_data(dtp_field="nld", dtp_pending_date=None)
+        await message.answer(
+            "Выберите <b>дату ближайшего затронутого занятия</b>:",
+            parse_mode="HTML",
+            reply_markup=date_calendar_keyboard(
+                "nld", today.year, today.month, with_time_later=False
+            ),
         )
         return
 
@@ -363,6 +400,191 @@ async def step_student_name(message: Message, state: FSMContext) -> None:
         return
     await state.update_data(student_name=value, student_external_id=None)
     await _goto_next(message, state, "student_name")
+
+
+# ---------------------------------------------------------------------------
+# Календарь даты / времени
+# ---------------------------------------------------------------------------
+
+_DTP_DATETIME = frozenset({"orig", "newdt"})
+_DTP_DATE_ONLY = frozenset({"ssd", "nld"})
+_DTP_TIME_ONLY = frozenset({"lessont"})
+_DTP_TICKET_FIELDS = frozenset({"orig", "newdt", "ssd", "nld", "lessont"})
+_DTP_FIELD_STEP = {
+    "orig": "original_datetime",
+    "newdt": "new_datetime",
+    "ssd": "schedule_start_date",
+    "nld": "nearest_lesson_date",
+    "lessont": "lesson_time",
+}
+
+
+def _parse_dtp_payload(data: str, prefix: str) -> tuple[str, str] | None:
+    """dtp:?:field:value → (field, value)."""
+    if not data.startswith(prefix):
+        return None
+    rest = data[len(prefix) :]
+    field, sep, value = rest.partition(":")
+    if not sep or not field:
+        return None
+    return field, value
+
+
+class _TicketDtpFilter(BaseFilter):
+    """Только поля одиночного/постоянного переноса (не замена/массовый)."""
+
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+
+    async def __call__(self, callback: CallbackQuery) -> bool | dict:
+        raw = callback.data or ""
+        if self.prefix == DatePickCB.MANUAL:
+            field = raw.removeprefix(DatePickCB.MANUAL)
+            if field not in _DTP_TICKET_FIELDS:
+                return False
+            return {"dtp_field": field, "dtp_value": ""}
+        parsed = _parse_dtp_payload(raw, self.prefix)
+        if not parsed or parsed[0] not in _DTP_TICKET_FIELDS:
+            return False
+        return {"dtp_field": parsed[0], "dtp_value": parsed[1]}
+
+
+@router.callback_query(F.data == DatePickCB.NOP)
+async def dtp_nop(callback: CallbackQuery) -> None:
+    await callback.answer()
+
+
+@router.callback_query(_TicketDtpFilter(DatePickCB.MONTH))
+async def dtp_month(
+    callback: CallbackQuery,
+    state: FSMContext,
+    dtp_field: str,
+    dtp_value: str,
+) -> None:
+    if not callback.message:
+        await callback.answer()
+        return
+    try:
+        year_s, month_s = dtp_value.split("-", 1)
+        year, month = int(year_s), int(month_s)
+    except ValueError:
+        await callback.answer("Некорректный месяц", show_alert=True)
+        return
+    with_time = dtp_field in _DTP_DATETIME
+    await callback.answer()
+    await callback.message.edit_reply_markup(
+        reply_markup=date_calendar_keyboard(
+            dtp_field, year, month, with_time_later=with_time
+        )
+    )
+
+
+@router.callback_query(_TicketDtpFilter(DatePickCB.DAY))
+async def dtp_day(
+    callback: CallbackQuery,
+    state: FSMContext,
+    dtp_field: str,
+    dtp_value: str,
+) -> None:
+    if not callback.message:
+        await callback.answer()
+        return
+    try:
+        picked = date.fromisoformat(dtp_value)
+    except ValueError:
+        await callback.answer("Некорректная дата", show_alert=True)
+        return
+
+    if dtp_field in _DTP_DATETIME:
+        await state.update_data(
+            dtp_field=dtp_field, dtp_pending_date=picked.isoformat()
+        )
+        await callback.answer()
+        await callback.message.edit_text(
+            f"Дата: <b>{picked.strftime('%d.%m.%Y')}</b>\n"
+            "Выберите <b>время</b> занятия:",
+            parse_mode="HTML",
+            reply_markup=time_keyboard(dtp_field),
+        )
+        return
+
+    if dtp_field in _DTP_DATE_ONLY:
+        step = _DTP_FIELD_STEP[dtp_field]
+        key = "schedule_start_date" if dtp_field == "ssd" else "nearest_lesson_date"
+        await state.update_data(**{key: picked.isoformat(), "dtp_pending_date": None})
+        await callback.answer(picked.strftime("%d.%m.%Y"))
+        await _goto_next(callback.message, state, step)
+        return
+
+    await callback.answer()
+
+
+@router.callback_query(_TicketDtpFilter(DatePickCB.TIME))
+async def dtp_time(
+    callback: CallbackQuery,
+    state: FSMContext,
+    dtp_field: str,
+    dtp_value: str,
+) -> None:
+    if not callback.message:
+        await callback.answer()
+        return
+    hhmm = dtp_value
+    data = await state.get_data()
+
+    if dtp_field in _DTP_TIME_ONLY:
+        await state.update_data(lesson_time=hhmm)
+        await callback.answer(hhmm)
+        await _goto_next(callback.message, state, "lesson_time")
+        return
+
+    if dtp_field not in _DTP_DATETIME:
+        await callback.answer()
+        return
+
+    pending = data.get("dtp_pending_date")
+    if not pending:
+        await callback.answer("Сначала выберите дату", show_alert=True)
+        return
+    try:
+        picked = date.fromisoformat(str(pending))
+    except ValueError:
+        await callback.answer("Сначала выберите дату", show_alert=True)
+        return
+
+    value = f"{picked.strftime('%d.%m.%Y')} {hhmm}"
+    if dtp_field == "orig":
+        await state.update_data(original_datetime=value, dtp_pending_date=None)
+        step = "original_datetime"
+    else:
+        await state.update_data(new_datetime=value, dtp_pending_date=None)
+        step = "new_datetime"
+    await callback.answer(value)
+    await _goto_next(callback.message, state, step)
+
+
+@router.callback_query(_TicketDtpFilter(DatePickCB.MANUAL))
+async def dtp_manual(
+    callback: CallbackQuery,
+    state: FSMContext,
+    dtp_field: str,
+    dtp_value: str,
+) -> None:
+    _ = dtp_value
+    hints = {
+        "orig": "Введите исходное время текстом\n(например: 20.11.2026 14:00):",
+        "newdt": "Введите новое время текстом\n(например: 21.11.2026 16:00):",
+        "ssd": "Введите дату начала расписания (ДД.ММ.ГГГГ):",
+        "nld": "Введите дату ближайшего занятия (ДД.ММ.ГГГГ):",
+        "lessont": "Введите время занятия (например 14:00):",
+    }
+    text = hints.get(dtp_field, "Введите значение текстом:")
+    await state.update_data(dtp_field=dtp_field, dtp_pending_date=None)
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            text, reply_markup=cancel_back_keyboard(show_back=True)
+        )
 
 
 @router.message(CreateTicketFSM.original_datetime)

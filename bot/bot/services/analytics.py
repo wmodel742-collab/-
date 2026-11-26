@@ -397,22 +397,30 @@ def student_stats_list(
     events = iter_transfer_events(session, date_range=rng)
     by_student: dict[str, list[TransferEvent]] = defaultdict(list)
     for e in events:
-        if not e.student_external_id:
-            continue
-        by_student[e.student_external_id].append(e)
+        # Без ID группируем по ФИО (иначе ученики «пропадают» из отчёта)
+        sid = (e.student_external_id or "").strip()
+        if sid:
+            key = f"id:{sid}"
+        else:
+            name_key = (e.student_name or "").strip().casefold()
+            if not name_key:
+                continue
+            key = f"name:{name_key}"
+        by_student[key].append(e)
 
     result: list[StudentStats] = []
-    for sid, evs in by_student.items():
+    for key, evs in by_student.items():
         evs_sorted = sorted(evs, key=lambda x: x.created_at)
         teachers = []
         seen_t: set[str] = set()
         for e in evs_sorted:
             if e.initiator == TicketInitiator.TEACHER:
-                key = e.teacher_name.casefold()
-                if key not in seen_t:
-                    seen_t.add(key)
+                tkey = e.teacher_name.casefold()
+                if tkey not in seen_t:
+                    seen_t.add(tkey)
                     teachers.append(e.teacher_name)
         name = evs_sorted[-1].student_name
+        sid = (evs_sorted[-1].student_external_id or "").strip()
         dates = sorted({e.created_at.date().strftime("%d.%m.%Y") for e in evs_sorted})
         agreed = sum(1 for e in evs_sorted if e.status == TicketStatus.DONE)
         open_c = sum(

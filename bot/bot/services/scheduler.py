@@ -70,10 +70,25 @@ async def _send_user(user: User, text: str, reply_markup=None) -> None:
         return
     try:
         await _bot.send_message(
-            chat_id=user.telegram_id, text=text, reply_markup=reply_markup
+            chat_id=user.telegram_id,
+            text=text,
+            reply_markup=reply_markup,
+            parse_mode="HTML",
         )
     except Exception:
-        logger.exception("Failed to DM user %s", user.telegram_id)
+        logger.exception("Failed to DM user %s (HTML) — retry plain", user.telegram_id)
+        try:
+            plain = (
+                text.replace("<b>", "")
+                .replace("</b>", "")
+                .replace("<i>", "")
+                .replace("</i>", "")
+            )
+            await _bot.send_message(
+                chat_id=user.telegram_id, text=plain, reply_markup=reply_markup
+            )
+        except Exception:
+            logger.exception("Failed to DM user %s", user.telegram_id)
 
 
 async def _send_chat(chat_id: int, text: str) -> None:
@@ -81,9 +96,19 @@ async def _send_chat(chat_id: int, text: str) -> None:
         logger.info("notify(skip bot): chat=%s %s", chat_id, text[:80])
         return
     try:
-        await _bot.send_message(chat_id=chat_id, text=text)
+        await _bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
     except Exception:
-        logger.exception("Failed to send work chat %s", chat_id)
+        logger.exception("Failed to send work chat %s (HTML) — retry plain", chat_id)
+        try:
+            plain = (
+                text.replace("<b>", "")
+                .replace("</b>", "")
+                .replace("<i>", "")
+                .replace("</i>", "")
+            )
+            await _bot.send_message(chat_id=chat_id, text=plain)
+        except Exception:
+            logger.exception("Failed to send work chat %s", chat_id)
 
 
 async def job_morning_handoff() -> None:

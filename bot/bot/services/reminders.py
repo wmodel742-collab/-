@@ -276,23 +276,33 @@ def reschedule_after_fire_subtask(
 
 
 def format_ticket_reminder_text(ticket: Ticket) -> str:
+    from bot.services.tickets import status_label_with_emoji
+
+    status = status_label_with_emoji(ticket.status)
     return (
-        f"⏰ Напоминание по заявке #{ticket.number}\n"
-        f"Статус: ждём ответа\n"
+        f"⏰ <b>Напоминание</b> по заявке №{ticket.number}\n"
+        f"Статус: {status}\n"
         f"Преподаватель: {ticket.teacher_name}\n"
         f"Ученик: {ticket.student_name or '—'}"
     )
 
 
 def format_subtask_reminder_text(subtask: TicketSubtask) -> str:
+    from bot.db.models import REPLACEMENT_STAGE_LABELS_RU
+    from bot.services.tickets import status_label_with_emoji
+
     ticket = subtask.ticket
     number = ticket.number if ticket else "?"
-    stage = ""
+    stage_line = ""
     if subtask.replacement_stage:
-        stage = f"\nЭтап: {subtask.replacement_stage.value}"
+        stage_ru = REPLACEMENT_STAGE_LABELS_RU.get(
+            subtask.replacement_stage, subtask.replacement_stage.value
+        )
+        stage_line = f"\nЭтап: {stage_ru}"
+    status = status_label_with_emoji(subtask.status)
     return (
-        f"⏰ Напоминание по заявке #{number}\n"
+        f"⏰ <b>Напоминание</b> по заявке №{number}\n"
         f"Ученик: {subtask.student_name}"
-        f"{stage}\n"
-        f"Статус: {subtask.status.value}"
+        f"{stage_line}\n"
+        f"Статус: {status}"
     )

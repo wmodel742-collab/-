@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 from aiogram import F, Router
+from aiogram.filters import BaseFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
@@ -15,6 +18,11 @@ from bot.db.models import (
     TicketType,
     User,
     UserRole,
+)
+from bot.keyboards.datetime_pick import (
+    DatePickCB,
+    date_calendar_keyboard,
+    time_keyboard,
 )
 from bot.keyboards.mass import (
     MassCB,
@@ -136,16 +144,6 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
             f"Ученик #{n}. Введите <b>ФИО</b>:",
             mass_cancel_back_keyboard(show_back=True),
         ),
-        "lesson_datetime": (
-            f"Ученик #{n}. <b>Даты/время занятий</b>\n"
-            "(например: 21.11 14:00, 23.11 14:00):",
-            mass_cancel_back_keyboard(show_back=True),
-        ),
-        "desired_new_datetime": (
-            f"Ученик #{n}. <b>Желаемые новые даты</b>\n"
-            "(или «—» если неизвестно):",
-            mass_cancel_back_keyboard(show_back=True),
-        ),
         "required_action": (
             f"Ученик #{n}. Выберите <b>необходимое действие</b>:",
             mass_required_action_keyboard(),
@@ -169,6 +167,30 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
         text = format_mass_preview(data)
         await message.answer(
             text, parse_mode="HTML", reply_markup=mass_preview_keyboard()
+        )
+        return
+
+    today = date.today()
+    if step == "lesson_datetime":
+        await state.update_data(dtp_field="mld", dtp_pending_date=None)
+        await message.answer(
+            f"Ученик #{n}. Выберите <b>дату занятия</b> в календаре\n"
+            "(потом время; несколько дат — «Ввести текстом»):",
+            parse_mode="HTML",
+            reply_markup=date_calendar_keyboard(
+                "mld", today.year, today.month, nav_prefix=MassCB.NAV
+            ),
+        )
+        return
+    if step == "desired_new_datetime":
+        await state.update_data(dtp_field="mdn", dtp_pending_date=None)
+        await message.answer(
+            f"Ученик #{n}. Выберите <b>желаемую новую дату</b>\n"
+            "(или «Ввести текстом» / «—» если неизвестно):",
+            parse_mode="HTML",
+            reply_markup=date_calendar_keyboard(
+                "mdn", today.year, today.month, nav_prefix=MassCB.NAV
+            ),
         )
         return
 
@@ -364,6 +386,137 @@ async def mass_student_name(message: Message, state: FSMContext) -> None:
     draft["student_external_id"] = ""
     await state.update_data(draft_student=draft)
     await _goto_next_student(message, state, "student_name")
+
+
+_MASS_DTP_FIELDS = frozenset({"mld", "mdn"})
+
+
+def _parse_mass_dtp(data: str, prefix: str) -> tuple[str, str] | None:
+    if not data.startswith(prefix):
+        return None
+    rest = data[len(prefix) :]
+    field, sep, value = rest.partition(":")
+    if not sep or not field:
+        return None
+    return field, value
+
+
+class _MassDtpFilter(BaseFilter):
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+
+    async def __call__(self, callback: CallbackQuery) -> bool | dict:
+        raw = callback.data or ""
+        if self.prefix == DatePickCB.MANUAL:
+            field = raw.removeprefix(DatePickCB.MANUAL)
+            if field not in _MASS_DTP_FIELDS:
+                return False
+            return {"dtp_field": field, "dtp_value": ""}
+        parsed = _parse_mass_dtp(raw, self.prefix)
+        if not parsed or parsed[0] not in _MASS_DTP_FIELDS:
+            return False
+        return {"dtp_field": parsed[0], "dtp_value": parsed[1]}
+
+
+@router.callback_query(_MassDtpFilter(DatePickCB.MONTH))
+async def mass_dtp_month(
+    callback: CallbackQuery, dtp_field: str, dtp_value: str
+) -> None:
+    if not callback.message:
+        await callback.answer()
+        return
+    try:
+        year_s, month_s = dtp_value.split("-", 1)
+        year, month = int(year_s), int(month_s)
+    except ValueError:
+        await callback.answer("Некорректный месяц", show_alert=True)
+        return
+    await callback.answer()
+    await callback.message.edit_reply_markup(
+        reply_markup=date_calendar_keyboard(
+            dtp_field, year, month, nav_prefix=MassCB.NAV
+        )
+    )
+
+
+@router.callback_query(_MassDtpFilter(DatePickCB.DAY))
+async def mass_dtp_day(
+    callback: CallbackQuery,
+    state: FSMContext,
+    dtp_field: str,
+    dtp_value: str,
+) -> None:
+    if not callback.message:
+        await callback.answer()
+        return
+    try:
+        picked = date.fromisoformat(dtp_value)
+    except ValueError:
+        await callback.answer("Некорректная дата", show_alert=True)
+        return
+    await state.update_data(dtp_field=dtp_field, dtp_pending_date=picked.isoformat())
+    await callback.answer()
+    await callback.message.edit_text(
+        f"Дата: <b>{picked.strftime('%d.%m.%Y')}</b>\n"
+        "Выберите <b>время</b>:",
+        parse_mode="HTML",
+        reply_markup=time_keyboard(dtp_field, nav_prefix=MassCB.NAV),
+    )
+
+
+@router.callback_query(_MassDtpFilter(DatePickCB.TIME))
+async def mass_dtp_time(
+    callback: CallbackQuery,
+    state: FSMContext,
+    dtp_field: str,
+    dtp_value: str,
+) -> None:
+    if not callback.message:
+        await callback.answer()
+        return
+    data = await state.get_data()
+    pending = data.get("dtp_pending_date")
+    if not pending:
+        await callback.answer("Сначала выберите дату", show_alert=True)
+        return
+    try:
+        picked = date.fromisoformat(str(pending))
+    except ValueError:
+        await callback.answer("Сначала выберите дату", show_alert=True)
+        return
+    value = f"{picked.strftime('%d.%m.%Y')} {dtp_value}"
+    draft = dict(data.get("draft_student") or {})
+    if dtp_field == "mld":
+        draft["lesson_datetime"] = value
+        step = "lesson_datetime"
+    else:
+        draft["desired_new_datetime"] = value
+        step = "desired_new_datetime"
+    await state.update_data(draft_student=draft, dtp_pending_date=None)
+    await callback.answer(value)
+    await _goto_next_student(callback.message, state, step)
+
+
+@router.callback_query(_MassDtpFilter(DatePickCB.MANUAL))
+async def mass_dtp_manual(
+    callback: CallbackQuery, dtp_field: str, dtp_value: str
+) -> None:
+    _ = dtp_value
+    if dtp_field == "mld":
+        text = (
+            "Введите даты/время текстом\n"
+            "(например: 21.11.2026 14:00, 23.11.2026 14:00):"
+        )
+    else:
+        text = (
+            "Введите желаемые даты текстом\n"
+            "(или «—» если неизвестно):"
+        )
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            text, reply_markup=mass_cancel_back_keyboard(show_back=True)
+        )
 
 
 @router.message(CreateMassFSM.lesson_datetime)

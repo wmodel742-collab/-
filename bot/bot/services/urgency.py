@@ -242,9 +242,14 @@ def urgency_target_key(ticket: Ticket) -> str:
 
 
 def format_urgency_message(ticket: Ticket) -> str:
+    from bot.db.models import TICKET_TYPE_LABELS_RU
+    from bot.services.tickets import status_label_with_emoji
+
+    type_ru = TICKET_TYPE_LABELS_RU.get(ticket.ticket_type, ticket.ticket_type.value)
+    status = status_label_with_emoji(ticket.status)
     return (
-        f"🚨 Срочная заявка #{ticket.number}\n"
-        f"Тип: {ticket.ticket_type.value}\n"
+        f"🚨 <b>Срочная заявка</b> №{ticket.number}\n"
+        f"Тип: {type_ru}\n"
         f"Преподаватель: {ticket.teacher_name}\n"
-        f"Статус: {ticket.status.value}"
+        f"Статус: {status}"
     )
