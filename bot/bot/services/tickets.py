@@ -116,6 +116,7 @@ def create_ticket(
     schedule_start_date: date | None = None,
     nearest_lesson_date: date | None = None,
     assignee: User | None = None,
+    is_urgent: bool = False,
 ) -> Ticket:
     """Создать заявку и запись в журнале истории."""
     if initial_state not in INITIAL_STATE_TO_STATUS:
@@ -169,6 +170,7 @@ def create_ticket(
         nearest_lesson_date=nearest_lesson_date,
         initiator=initiator,
         comment=(comment or "").strip() or None,
+        is_urgent=bool(is_urgent),
         creator_id=creator.id,
         assignee_id=assignee.id if assignee else None,
     )
@@ -189,7 +191,10 @@ def create_ticket(
         session,
         actor_telegram_id=creator.telegram_id,
         action="ticket_created",
-        details=f"number={ticket.number}; type={ticket_type.value}; status={status.value}",
+        details=(
+            f"number={ticket.number}; type={ticket_type.value}; "
+            f"status={status.value}; urgent={int(bool(is_urgent))}"
+        ),
     )
     from bot.services.reminders import sync_ticket_reminders
     from bot.services.warnings import dispatch_stability_warnings
@@ -236,7 +241,7 @@ def list_active_tickets(session: Session) -> list[Ticket]:
             joinedload(Ticket.subtasks),
         )
         .filter(Ticket.status.in_(ACTIVE_STATUSES))
-        .order_by(Ticket.created_at.desc())
+        .order_by(Ticket.is_urgent.desc(), Ticket.created_at.desc())
         .all()
     )
 
@@ -250,7 +255,22 @@ def list_waiting_reply_tickets(session: Session) -> list[Ticket]:
             joinedload(Ticket.subtasks),
         )
         .filter(Ticket.status == TicketStatus.WAITING_REPLY)
-        .order_by(Ticket.updated_at.desc())
+        .order_by(Ticket.is_urgent.desc(), Ticket.updated_at.desc())
+        .all()
+    )
+
+
+def list_urgent_flag_tickets(session: Session) -> list[Ticket]:
+    """Активные заявки с ручным флагом срочности (вне очереди)."""
+    return (
+        session.query(Ticket)
+        .options(
+            joinedload(Ticket.creator),
+            joinedload(Ticket.assignee),
+            joinedload(Ticket.subtasks),
+        )
+        .filter(Ticket.status.in_(ACTIVE_STATUSES), Ticket.is_urgent.is_(True))
+        .order_by(Ticket.created_at.desc())
         .all()
     )
 
@@ -325,9 +345,52 @@ def can_manage_ticket(user: User, ticket: Ticket) -> bool:
     if user.role == UserRole.SENIOR_TEACHER:
         if ticket.creator_id == user.id:
             return True
+        # Срочный аларм — старший может вести сам (в т.ч. после «Забрать себе»)
+        if ticket.is_urgent:
+            return True
         # Старшие помогают по подбору замены (в т.ч. по запросу «нужна помощь»)
         return ticket.ticket_type in REPLACEMENT_TICKET_TYPES
     return False
+
+
+def can_claim_ticket(user: User, ticket: Ticket) -> bool:
+    """Админ / куратор / старший могут забрать активную заявку на себя."""
+    if ticket.status not in ACTIVE_STATUSES:
+        return False
+    if ticket.assignee_id == user.id:
+        return False
+    if user.role in (UserRole.ADMIN, UserRole.CURATOR):
+        return True
+    if user.role == UserRole.SENIOR_TEACHER:
+        # Старший — особенно для срочных; также свои/замены/переносы, которые видит
+        return ticket.is_urgent or can_view_ticket(user, ticket)
+    return False
+
+
+def claim_ticket(session: Session, *, ticket: Ticket, actor: User) -> Ticket:
+    """Назначить заявку на себя (вне очереди / срочный захват)."""
+    if not can_claim_ticket(actor, ticket):
+        raise PermissionError("Нельзя забрать эту заявку.")
+    old = ticket.assignee
+    old_name = old.name if old else "—"
+    ticket.assignee_id = actor.id
+    session.flush()
+    history = TicketHistory(
+        ticket_id=ticket.id,
+        actor_user_id=actor.id,
+        old_status=ticket.status,
+        new_status=ticket.status,
+        comment=f"Забрал(а) себе: {old_name} → {actor.name}",
+    )
+    session.add(history)
+    write_audit(
+        session,
+        actor_telegram_id=actor.telegram_id,
+        action="ticket_claimed",
+        details=f"number={ticket.number}; from={old.id if old else None}; to={actor.id}",
+    )
+    session.flush()
+    return ticket
 
 
 def can_view_ticket(user: User, ticket: Ticket) -> bool:
@@ -339,6 +402,9 @@ def can_view_ticket(user: User, ticket: Ticket) -> bool:
         return True
     if user.role == UserRole.SENIOR_TEACHER:
         if ticket.creator_id == user.id:
+            return True
+        # Срочные алармы видят все старшие (чтобы забрать на себя)
+        if ticket.is_urgent:
             return True
         # Старшие видят переносы (чтобы оставить заметку о выбранной замене)
         # и заявки на подбор замены.
@@ -545,8 +611,9 @@ def format_ticket_card(ticket: Ticket, *, with_history: bool = False) -> str:
     type_label = TICKET_TYPE_LABELS_RU[ticket.ticket_type]
     status_label = status_label_with_emoji(ticket.status)
 
+    alarm = "🚨 <b>СРОЧНО</b>\n" if ticket.is_urgent else ""
     lines = [
-        f"🧾 <b>Заявка №{ticket.number}</b> — {type_label}",
+        f"{alarm}🧾 <b>Заявка №{ticket.number}</b> — {type_label}",
         f"Статус: <b>{status_label}</b>",
         f"Преподаватель: {ticket.teacher_name}",
         f"Ученик: {ticket.student_name or '—'}",
@@ -603,12 +670,13 @@ def format_ticket_card(ticket: Ticket, *, with_history: bool = False) -> str:
 def format_ticket_brief(ticket: Ticket) -> str:
     status = status_label_with_emoji(ticket.status)
     ttype = TICKET_TYPE_LABELS_RU[ticket.ticket_type]
+    alarm = "🚨 " if ticket.is_urgent else ""
     if ticket.ticket_type == TicketType.MASS:
         from bot.services.mass import compute_mass_progress
 
         progress = compute_mass_progress(ticket)
         return (
-            f"{status} · №{ticket.number} · {ttype}\n"
+            f"{alarm}{status} · №{ticket.number} · {ttype}\n"
             f"{ticket.teacher_name} · учеников {progress.total} "
             f"(готово {progress.done}/{progress.total})"
         )
@@ -619,19 +687,22 @@ def format_ticket_brief(ticket: Ticket) -> str:
 
         progress = compute_replacement_progress(ticket)
         return (
-            f"{status} · №{ticket.number} · {ttype}\n"
+            f"{alarm}{status} · №{ticket.number} · {ttype}\n"
             f"{ticket.teacher_name} · учеников {progress.total} "
             f"(закрыто {progress.closed}/{progress.total})"
         )
     return (
-        f"{status} · №{ticket.number} · {ttype}\n"
+        f"{alarm}{status} · №{ticket.number} · {ttype}\n"
         f"{ticket.teacher_name} → {ticket.student_name or '—'}\n"
         f"{format_transfer_summary(ticket)}"
     )
 
 
 def group_tickets_by_status(tickets: list[Ticket]) -> list[tuple[TicketStatus, list[Ticket]]]:
-    """Группы в порядке: не обработано → ждём → выполнено → отказ."""
+    """Группы в порядке: не обработано → ждём → выполнено → отказ.
+
+    Внутри группы срочные (аларм) идут первыми.
+    """
     order = (
         TicketStatus.NOT_PROCESSED,
         TicketStatus.WAITING_REPLY,
@@ -641,6 +712,10 @@ def group_tickets_by_status(tickets: list[Ticket]) -> list[tuple[TicketStatus, l
     buckets: dict[TicketStatus, list[Ticket]] = {s: [] for s in order}
     for ticket in tickets:
         buckets.setdefault(ticket.status, []).append(ticket)
+    for status in buckets:
+        buckets[status].sort(
+            key=lambda t: (0 if t.is_urgent else 1, -(t.created_at.timestamp() if t.created_at else 0))
+        )
     return [(status, buckets[status]) for status in order if buckets.get(status)]
 
 
@@ -664,6 +739,17 @@ def format_ticket_list_text(
 def ticket_payload_from_fsm(data: dict[str, Any]) -> dict[str, Any]:
     """Собрать kwargs для create_ticket из FSM data."""
     ticket_type = TicketType(data["ticket_type"])
+    comment = (data.get("comment") or "").strip() or None
+    need = data.get("urgent_need")
+    need_labels = {
+        "cancel": "СРОЧНО: отменить сегодняшний урок",
+        "replace": "СРОЧНО: найти замену на сегодня",
+        "reschedule": "СРОЧНО: перенести сегодняшний урок",
+    }
+    if data.get("is_urgent") and need in need_labels:
+        prefix = need_labels[need]
+        comment = f"{prefix}. {comment}" if comment else prefix
+
     payload: dict[str, Any] = {
         "ticket_type": ticket_type,
         "teacher_name": data["teacher_name"],
@@ -671,7 +757,8 @@ def ticket_payload_from_fsm(data: dict[str, Any]) -> dict[str, Any]:
         "student_external_id": data.get("student_external_id") or None,
         "initiator": TicketInitiator(data["initiator"]),
         "initial_state": data.get("initial_state", "not_written"),
-        "comment": data.get("comment") or None,
+        "comment": comment,
+        "is_urgent": bool(data.get("is_urgent")),
     }
     if ticket_type == TicketType.ONE_TIME:
         payload["original_datetime"] = data["original_datetime"]
@@ -702,11 +789,23 @@ def format_preview_from_fsm(data: dict[str, Any]) -> str:
     type_label = TICKET_TYPE_LABELS_RU[ticket_type]
     initiator = TicketInitiator(data["initiator"])
     initial = data.get("initial_state", "not_written")
+    alarm = "🚨 <b>СРОЧНО (вне очереди)</b>\n" if data.get("is_urgent") else ""
+    need_ru = {
+        "cancel": "отменить урок",
+        "replace": "найти замену",
+        "reschedule": "перенести урок",
+    }.get(str(data.get("urgent_need") or ""), "")
     lines = [
-        f"📋 <b>Превью: {type_label}</b>",
-        f"Преподаватель: {data['teacher_name']}",
-        f"Ученик: {data['student_name']}",
+        f"{alarm}📋 <b>Превью: {type_label}</b>",
     ]
+    if need_ru:
+        lines.append(f"Нужно: {need_ru}")
+    lines.extend(
+        [
+            f"Преподаватель: {data['teacher_name']}",
+            f"Ученик: {data['student_name']}",
+        ]
+    )
     if ticket_type == TicketType.ONE_TIME:
         new_dt = (data.get("new_datetime") or "").strip() or "ещё не согласовано"
         mode = data.get("slot_mode")

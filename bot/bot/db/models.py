@@ -346,6 +346,10 @@ class Ticket(Base):
         nullable=False,
     )
     comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Ручная срочность (сегодня / связь пропала) — вне очереди, с алармом
+    is_urgent: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0", index=True
+    )
 
     creator_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
     assignee_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)

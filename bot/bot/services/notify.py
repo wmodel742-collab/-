@@ -23,8 +23,15 @@ logger = logging.getLogger("avoperenos.notify")
 def format_new_ticket_duty_notification(ticket: Ticket, *, creator: User) -> str:
     """Краткое ЛС дежурному / кураторам о новой заявке."""
     type_label = TICKET_TYPE_LABELS_RU.get(ticket.ticket_type, ticket.ticket_type.value)
+    if ticket.is_urgent:
+        head = (
+            f"🚨 <b>СРОЧНО · вне очереди №{ticket.number}</b> — "
+            f"{escape(type_label)}"
+        )
+    else:
+        head = f"🆕 <b>Новая заявка №{ticket.number}</b> — {escape(type_label)}"
     lines = [
-        f"🆕 <b>Новая заявка №{ticket.number}</b> — {escape(type_label)}",
+        head,
         f"Создал: {escape(creator.name)}",
         f"Преподаватель: {escape(ticket.teacher_name)}",
     ]
@@ -75,12 +82,22 @@ def list_active_curators(session: Session) -> list[User]:
     )
 
 
+def list_active_seniors(session: Session) -> list[User]:
+    return (
+        session.query(User)
+        .filter(User.role == UserRole.SENIOR_TEACHER, User.active.is_(True))
+        .order_by(User.id.asc())
+        .all()
+    )
+
+
 def recipients_for_new_ticket_duty(
     session: Session, *, ticket: Ticket, creator: User
 ) -> list[User]:
     """Кому слать о новой заявке.
 
     Всегда: текущий дежурный + все активные кураторы + ответственный.
+    Срочные алармы — ещё и старшим преподавателям (могут забрать задачу).
     Автора заявки не дублируем (если создал куратор сам себе — другим кураторам всё равно шлём).
     """
     seen: set[int] = set()
@@ -100,6 +117,9 @@ def recipients_for_new_ticket_duty(
     for curator in list_active_curators(session):
         add(curator)
     add(ticket.assignee)
+    if ticket.is_urgent:
+        for senior in list_active_seniors(session):
+            add(senior)
     return result
 
 
@@ -214,7 +234,8 @@ async def notify_new_ticket(
         names = ", ".join(u.name for u in recipients[:5])
         more = f" (+{len(recipients) - 5})" if len(recipients) > 5 else ""
         extra = " + рабочий чат" if chat_ok else ""
-        return f"🔔 Уведомлены кураторы: {names}{more}{extra}"
+        who = "кураторы и старшие" if ticket.is_urgent else "кураторы"
+        return f"🔔 Уведомлены {who}: {names}{more}{extra}"
     if chat_ok:
         return "🔔 Уведомление отправлено в рабочий чат (ЛС кураторам не дошло)"
     return (

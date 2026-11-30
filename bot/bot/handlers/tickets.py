@@ -40,14 +40,17 @@ from bot.keyboards.tickets import (
     ticket_card_keyboard,
     tickets_list_keyboard,
     transfer_type_keyboard,
+    urgent_need_keyboard,
     weekday_keyboard,
 )
 from bot.middlewares.auth import user_has_role
 from bot.services.tickets import (
     add_ticket_comment,
+    can_claim_ticket,
     can_manage_ticket,
     can_view_ticket,
     change_ticket_status,
+    claim_ticket,
     create_ticket,
     format_preview_from_fsm,
     format_ticket_card,
@@ -55,6 +58,7 @@ from bot.services.tickets import (
     get_ticket_by_id,
     list_active_tickets,
     list_tickets_by_creator,
+    list_urgent_flag_tickets,
     list_waiting_reply_tickets,
     parse_date_ru,
     search_tickets,
@@ -66,6 +70,7 @@ router = Router(name="tickets")
 
 class CreateTicketFSM(StatesGroup):
     choosing_type = State()
+    urgent_need = State()
     teacher = State()
     student_name = State()
     student_id = State()
@@ -113,6 +118,13 @@ PERMANENT_STEPS = (
     "schedule_start_date",
     "nearest_lesson_date",
 ) + COMMON_TAIL
+# Срочно сегодня: без выбора нового слота — куратор решит по ходу
+URGENT_STEPS = (
+    "urgent_need",
+    "teacher",
+    "student_name",
+    "original_datetime",
+) + COMMON_TAIL
 
 # Шаги нового слота — только если уже согласовано
 _AGREED_ONLY_STEPS = frozenset(
@@ -121,6 +133,7 @@ _AGREED_ONLY_STEPS = frozenset(
 
 STEP_TO_STATE: dict[str, State] = {
     "choosing_type": CreateTicketFSM.choosing_type,
+    "urgent_need": CreateTicketFSM.urgent_need,
     "teacher": CreateTicketFSM.teacher,
     "student_name": CreateTicketFSM.student_name,
     "original_datetime": CreateTicketFSM.original_datetime,
@@ -145,7 +158,9 @@ def _can_create(user: User) -> bool:
 
 
 def _can_list_active(user: User) -> bool:
-    return user_has_role(user, UserRole.CURATOR, UserRole.ADMIN)
+    return user_has_role(
+        user, UserRole.CURATOR, UserRole.ADMIN, UserRole.SENIOR_TEACHER
+    )
 
 
 def _can_list_mine(user: User) -> bool:
@@ -187,7 +202,8 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
         "comment": (
             "Комментарий (или «Пропустить»):\n"
             "Сюда можно вписать <b>окна, которые может предложить препод</b>, "
-            "и что нужно сказать ученику.",
+            "и что нужно сказать ученику.\n"
+            "Для срочного кейса — кратко, что случилось со связью / уроком.",
             comment_keyboard(),
         ),
         "initial_state": (
@@ -209,13 +225,32 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
         )
         return
 
+    if step == "urgent_need":
+        await message.answer(
+            "🚨 <b>Срочно сегодня</b>\n"
+            "Связь у препода плохая / урок вот-вот — что нужно сделать?",
+            parse_mode="HTML",
+            reply_markup=urgent_need_keyboard(),
+        )
+        return
+
     # Дата/время через календарь (для срочных уведомлений «урок близко»)
     today = date.today()
     if step == "original_datetime":
+        data = await state.get_data()
         await state.update_data(dtp_field="orig", dtp_pending_date=None)
+        if data.get("is_urgent"):
+            prompt = (
+                "Выберите <b>время сегодняшнего</b> занятия в календаре\n"
+                "(дата — сегодня, затем время):"
+            )
+        else:
+            prompt = (
+                "Выберите <b>дату исходного</b> занятия в календаре\n"
+                "(потом выберете время):"
+            )
         await message.answer(
-            "Выберите <b>дату исходного</b> занятия в календаре\n"
-            "(потом выберете время):",
+            prompt,
             parse_mode="HTML",
             reply_markup=date_calendar_keyboard("orig", today.year, today.month),
         )
@@ -291,6 +326,8 @@ def _steps_for(ticket_type: str) -> tuple[str, ...]:
 
 
 def _effective_steps(data: dict) -> list[str]:
+    if data.get("is_urgent"):
+        return list(URGENT_STEPS)
     steps = list(_steps_for(str(data["ticket_type"])))
     if data.get("slot_mode") in {"search", "later"}:
         steps = [s for s in steps if s not in _AGREED_ONLY_STEPS]
@@ -325,11 +362,32 @@ async def start_create_ticket(
         current_step="choosing_type",
         comment="",
         initial_state="not_written",
+        is_urgent=False,
     )
     await message.answer(
         "🥑 Создание заявки на перенос.\nВыберите тип:",
         reply_markup=transfer_type_keyboard(),
     )
+
+
+@router.message(F.text == "🚨 Срочно сегодня")
+async def start_urgent_today(
+    message: Message, state: FSMContext, db_user: User
+) -> None:
+    if not _can_create(db_user):
+        await message.answer("Недостаточно прав для создания заявки.")
+        return
+    await state.clear()
+    await state.update_data(
+        ticket_type=TicketType.ONE_TIME.value,
+        is_urgent=True,
+        slot_mode="search",
+        new_datetime=None,
+        comment="",
+        initial_state="not_written",
+        current_step="urgent_need",
+    )
+    await _prompt_step(message, state, "urgent_need")
 
 
 @router.callback_query(CreateTicketFSM.choosing_type, F.data.startswith(TicketCB.TYPE))
@@ -341,7 +399,26 @@ async def choose_type(callback: CallbackQuery, state: FSMContext, db_user: User)
     if raw not in (TicketType.ONE_TIME.value, TicketType.PERMANENT.value):
         await callback.answer("Неизвестный тип", show_alert=True)
         return
-    await state.update_data(ticket_type=raw, current_step="teacher")
+    await state.update_data(
+        ticket_type=raw, current_step="teacher", is_urgent=False
+    )
+    await callback.answer()
+    if callback.message:
+        await _prompt_step(callback.message, state, "teacher")
+
+
+@router.callback_query(CreateTicketFSM.urgent_need, F.data.startswith(TicketCB.URGENT))
+async def choose_urgent_need(
+    callback: CallbackQuery, state: FSMContext, db_user: User
+) -> None:
+    if not _can_create(db_user):
+        await callback.answer("Нет прав", show_alert=True)
+        return
+    raw = (callback.data or "").removeprefix(TicketCB.URGENT)
+    if raw not in ("cancel", "replace", "reschedule"):
+        await callback.answer("Неизвестный вариант", show_alert=True)
+        return
+    await state.update_data(urgent_need=raw, current_step="teacher")
     await callback.answer()
     if callback.message:
         await _prompt_step(callback.message, state, "teacher")
@@ -378,8 +455,19 @@ async def go_back(callback: CallbackQuery, state: FSMContext, db_user: User) -> 
     data = await state.get_data()
     current = data.get("current_step", "choosing_type")
     ticket_type = data.get("ticket_type")
+    is_urgent = bool(data.get("is_urgent"))
 
-    if current == "choosing_type" or not ticket_type:
+    if current == "urgent_need":
+        await state.clear()
+        await callback.answer("Отменено")
+        if callback.message:
+            await callback.message.answer(
+                "Срочная заявка отменена.",
+                reply_markup=main_menu_keyboard(db_user),
+            )
+        return
+
+    if current == "choosing_type" or (not ticket_type and not is_urgent):
         await state.set_state(CreateTicketFSM.choosing_type)
         await state.update_data(current_step="choosing_type")
         await callback.answer()
@@ -388,6 +476,12 @@ async def go_back(callback: CallbackQuery, state: FSMContext, db_user: User) -> 
                 "Выберите тип переноса:",
                 reply_markup=transfer_type_keyboard(),
             )
+        return
+
+    if current == "teacher" and is_urgent:
+        await callback.answer()
+        if callback.message:
+            await _prompt_step(callback.message, state, "urgent_need")
         return
 
     if current == "teacher":
@@ -406,7 +500,9 @@ async def go_back(callback: CallbackQuery, state: FSMContext, db_user: User) -> 
         await callback.answer()
         return
     idx = steps.index(current)
-    prev_step = steps[idx - 1] if idx > 0 else "choosing_type"
+    prev_step = steps[idx - 1] if idx > 0 else (
+        "urgent_need" if is_urgent else "choosing_type"
+    )
     await callback.answer()
     if callback.message:
         if prev_step == "choosing_type":
@@ -870,7 +966,7 @@ async def preview_create(
             f"{notify_status}\n\n"
             + format_ticket_card(ticket, with_history=False),
             parse_mode="HTML",
-            reply_markup=_card_markup_for(ticket),
+            reply_markup=_card_markup_for(ticket, viewer=db_user),
         )
         await callback.message.answer(
             "Главное меню:",
@@ -916,15 +1012,36 @@ async def menu_active(
     message: Message, session: Session, db_user: User, state: FSMContext
 ) -> None:
     if not _can_list_active(db_user):
-        await message.answer("Раздел доступен кураторам и администратору.")
+        await message.answer("Раздел доступен кураторам, старшим и администратору.")
         return
     await state.clear()
     tickets = list_active_tickets(session)
+    if db_user.role == UserRole.SENIOR_TEACHER:
+        tickets = [t for t in tickets if can_view_ticket(db_user, t)]
     await _send_ticket_list(
         message,
         tickets,
         title="Активные заявки",
         empty="Активных заявок нет.",
+    )
+
+
+@router.message(F.text == "🚨 Срочные")
+async def menu_urgent(
+    message: Message, session: Session, db_user: User, state: FSMContext
+) -> None:
+    if not _can_list_active(db_user):
+        await message.answer("Раздел доступен кураторам, старшим и администратору.")
+        return
+    await state.clear()
+    tickets = list_urgent_flag_tickets(session)
+    if db_user.role == UserRole.SENIOR_TEACHER:
+        tickets = [t for t in tickets if can_view_ticket(db_user, t)]
+    await _send_ticket_list(
+        message,
+        tickets,
+        title="🚨 Срочные (вне очереди)",
+        empty="Срочных алармов сейчас нет.",
     )
 
 
@@ -939,6 +1056,8 @@ async def callback_open_active(
     await state.clear()
     await callback.answer()
     tickets = list_active_tickets(session)
+    if db_user.role == UserRole.SENIOR_TEACHER:
+        tickets = [t for t in tickets if can_view_ticket(db_user, t)]
     if callback.message:
         await _send_ticket_list(
             callback.message,
@@ -1022,12 +1141,14 @@ async def menu_search_query(
 # ---------------------------------------------------------------------------
 
 
-def _card_markup_for(ticket: Ticket, *, detailed: bool = False):
+def _card_markup_for(
+    ticket: Ticket, *, detailed: bool = False, viewer: User | None = None
+):
     if ticket.ticket_type == TicketType.MASS:
         return mass_ticket_card_keyboard(ticket, detailed=detailed)
     if ticket.ticket_type in REPLACEMENT_TICKET_TYPES:
         return replacement_ticket_card_keyboard(ticket, detailed=detailed)
-    return ticket_card_keyboard(ticket, detailed=detailed)
+    return ticket_card_keyboard(ticket, detailed=detailed, viewer=viewer)
 
 
 @router.callback_query(F.data.startswith(TicketCB.OPEN))
@@ -1050,7 +1171,9 @@ async def open_ticket_card(
         await callback.message.answer(
             format_ticket_card(ticket, with_history=False),
             parse_mode="HTML",
-            reply_markup=_card_markup_for(ticket, detailed=False),
+            reply_markup=_card_markup_for(
+                ticket, detailed=False, viewer=db_user
+            ),
         )
 
 
@@ -1074,7 +1197,43 @@ async def open_ticket_details(
         await callback.message.answer(
             format_ticket_card(ticket, with_history=True),
             parse_mode="HTML",
-            reply_markup=_card_markup_for(ticket, detailed=True),
+            reply_markup=_card_markup_for(
+                ticket, detailed=True, viewer=db_user
+            ),
+        )
+
+
+@router.callback_query(F.data.startswith(TicketCB.CLAIM))
+async def action_claim(
+    callback: CallbackQuery, session: Session, db_user: User
+) -> None:
+    raw = (callback.data or "").removeprefix(TicketCB.CLAIM)
+    if not raw.isdigit():
+        await callback.answer("Некорректная заявка", show_alert=True)
+        return
+    ticket = get_ticket_by_id(session, int(raw))
+    if ticket is None:
+        await callback.answer("Заявка не найдена", show_alert=True)
+        return
+    if not can_claim_ticket(db_user, ticket):
+        await callback.answer("Нельзя забрать эту заявку", show_alert=True)
+        return
+    try:
+        claim_ticket(session, ticket=ticket, actor=db_user)
+        session.commit()
+    except PermissionError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    ticket = get_ticket_by_id(session, ticket.id) or ticket
+    await callback.answer("Заявка у вас")
+    if callback.message:
+        await callback.message.answer(
+            f"✅ Вы забрали заявку №{ticket.number}.\n\n"
+            + format_ticket_card(ticket, with_history=False),
+            parse_mode="HTML",
+            reply_markup=_card_markup_for(
+                ticket, detailed=False, viewer=db_user
+            ),
         )
 
 
@@ -1111,7 +1270,7 @@ async def _apply_status_action(
         await callback.message.answer(
             format_ticket_card(ticket, with_history=False),
             parse_mode="HTML",
-            reply_markup=ticket_card_keyboard(ticket),
+            reply_markup=ticket_card_keyboard(ticket, viewer=db_user),
         )
 
 

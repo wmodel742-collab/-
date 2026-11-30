@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from bot.db.models import Ticket, TicketStatus, WEEKDAY_LABELS_RU
+from bot.db.models import Ticket, TicketStatus, User, WEEKDAY_LABELS_RU
 
 
 class TicketCB:
@@ -22,6 +22,8 @@ class TicketCB:
     SKIP = "tkt:skip:"
     WEEKDAY = "tkt:wd:"
     SLOT = "tkt:slot:"
+    URGENT = "tkt:urg:"
+    CLAIM = "tkt:claim:"
 
 
 def slot_mode_keyboard(*, show_back: bool = True) -> InlineKeyboardMarkup:
@@ -93,6 +95,40 @@ def transfer_type_keyboard() -> InlineKeyboardMarkup:
             ],
         ]
     )
+
+
+def urgent_need_keyboard(*, show_back: bool = False) -> InlineKeyboardMarkup:
+    """Что нужно при срочном сегодняшнем кейсе."""
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="❌ Отменить сегодняшний урок",
+                callback_data=f"{TicketCB.URGENT}cancel",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🔄 Найти замену на сегодня",
+                callback_data=f"{TicketCB.URGENT}replace",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📅 Перенести сегодняшний урок",
+                callback_data=f"{TicketCB.URGENT}reschedule",
+            )
+        ],
+    ]
+    nav: list[InlineKeyboardButton] = []
+    if show_back:
+        nav.append(
+            InlineKeyboardButton(text="◀️ Назад", callback_data=f"{TicketCB.NAV}back")
+        )
+    nav.append(
+        InlineKeyboardButton(text="❌ Отмена", callback_data=f"{TicketCB.NAV}cancel")
+    )
+    rows.append(nav)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def initiator_keyboard(*, show_back: bool = True) -> InlineKeyboardMarkup:
@@ -234,11 +270,31 @@ def preview_keyboard() -> InlineKeyboardMarkup:
 
 
 def ticket_card_keyboard(
-    ticket: Ticket, *, detailed: bool = False
+    ticket: Ticket,
+    *,
+    detailed: bool = False,
+    viewer: User | None = None,
 ) -> InlineKeyboardMarkup:
     """Кнопки действий по карточке. Не авто-закрываем в «Выполнено»."""
+    from bot.services.tickets import can_claim_ticket
+
     tid = ticket.id
     rows: list[list[InlineKeyboardButton]] = []
+
+    if viewer is not None and can_claim_ticket(viewer, ticket):
+        claim_label = (
+            "🙋 Забрать себе (срочно)"
+            if ticket.is_urgent
+            else "🙋 Забрать себе"
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=claim_label,
+                    callback_data=f"{TicketCB.CLAIM}{tid}",
+                )
+            ]
+        )
 
     if ticket.status != TicketStatus.DONE:
         rows.append(
@@ -314,14 +370,15 @@ def tickets_list_keyboard(tickets: list[Ticket]) -> InlineKeyboardMarkup:
         ordered.extend(group)
     for ticket in ordered[:20]:
         emoji = TICKET_STATUS_EMOJI.get(ticket.status, "·")
+        alarm = "🚨" if ticket.is_urgent else emoji
         tval = ticket.ticket_type.value
         if tval == "mass":
-            label = f"{emoji} №{ticket.number} · масс · {ticket.teacher_name}"
+            label = f"{alarm} №{ticket.number} · масс · {ticket.teacher_name}"
         elif tval in ("dismissal", "temporary_absence"):
             short = "увол" if tval == "dismissal" else "отсут"
-            label = f"{emoji} №{ticket.number} · {short} · {ticket.teacher_name}"
+            label = f"{alarm} №{ticket.number} · {short} · {ticket.teacher_name}"
         else:
-            label = f"{emoji} №{ticket.number} · {ticket.student_name}"
+            label = f"{alarm} №{ticket.number} · {ticket.student_name}"
         rows.append(
             [
                 InlineKeyboardButton(

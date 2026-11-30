@@ -103,6 +103,9 @@ def replacement_nearest_deadline(ticket: Ticket, *, tz) -> datetime | None:
 def ticket_is_urgent(session: Session, ticket: Ticket, *, now: datetime | None = None) -> bool:
     if ticket.status not in ACTIVE_STATUSES:
         return False
+    # Ручной аларм (связь пропала / сегодня срочно) — всегда вне очереди
+    if ticket.is_urgent:
+        return True
     cfg = load_automation_config(session)
     tz = schedule_service.get_school_tz(session)
     moment = now or schedule_service.school_now(session)
@@ -175,12 +178,15 @@ def list_urgent_tickets(session: Session, *, now: datetime | None = None) -> lis
     tickets = (
         session.query(Ticket)
         .filter(Ticket.status.in_(ACTIVE_STATUSES))
-        .order_by(Ticket.number.asc())
+        .order_by(Ticket.is_urgent.desc(), Ticket.number.asc())
         .all()
     )
     for t in tickets:
         _ = t.subtasks
-    return [t for t in tickets if ticket_is_urgent(session, t, now=now)]
+    urgent = [t for t in tickets if ticket_is_urgent(session, t, now=now)]
+    # Ручные алармы первыми, затем остальные срочные по дедлайну
+    urgent.sort(key=lambda t: (0 if t.is_urgent else 1, t.number))
+    return urgent
 
 
 def _last_notification(
@@ -202,6 +208,7 @@ def can_send_urgency(
     *,
     target_key: str,
     now: datetime | None = None,
+    allow_off_hours: bool = False,
 ) -> bool:
     cfg = load_automation_config(session)
     moment = now or utcnow()
@@ -212,7 +219,11 @@ def can_send_urgency(
     else:
         local = local.astimezone(schedule_service.get_school_tz(session))
 
-    if not is_within_work_hours(local, work_start, work_end) and not cfg.notify_off_hours:
+    if (
+        not allow_off_hours
+        and not is_within_work_hours(local, work_start, work_end)
+        and not cfg.notify_off_hours
+    ):
         return False
 
     last = _last_notification(session, kind="urgency", target_key=target_key)
@@ -247,9 +258,19 @@ def format_urgency_message(ticket: Ticket) -> str:
 
     type_ru = TICKET_TYPE_LABELS_RU.get(ticket.ticket_type, ticket.ticket_type.value)
     status = status_label_with_emoji(ticket.status)
-    return (
-        f"🚨 <b>Срочная заявка</b> №{ticket.number}\n"
-        f"Тип: {type_ru}\n"
-        f"Преподаватель: {ticket.teacher_name}\n"
-        f"Статус: {status}"
+    title = (
+        "🚨 <b>СРОЧНО · вне очереди</b>"
+        if ticket.is_urgent
+        else "🚨 <b>Срочная заявка</b>"
     )
+    lines = [
+        f"{title} №{ticket.number}",
+        f"Тип: {type_ru}",
+        f"Преподаватель: {ticket.teacher_name}",
+    ]
+    if ticket.student_name:
+        lines.append(f"Ученик: {ticket.student_name}")
+    if ticket.comment and ticket.is_urgent:
+        lines.append(f"📌 {ticket.comment}")
+    lines.append(f"Статус: {status}")
+    return "\n".join(lines)

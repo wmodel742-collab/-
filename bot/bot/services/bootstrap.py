@@ -12,10 +12,29 @@ from bot.services.schedule import ensure_default_cycle, seed_schedule_settings
 from bot.services.users import write_audit
 
 
+def _ensure_sqlite_columns(engine) -> None:
+    """Добавляет новые колонки в уже существующую SQLite (без alembic на Windows)."""
+    if engine.dialect.name != "sqlite":
+        return
+    with engine.begin() as conn:
+        rows = conn.exec_driver_sql("PRAGMA table_info(tickets)").fetchall()
+        if not rows:
+            return
+        names = {row[1] for row in rows}
+        if "is_urgent" not in names:
+            conn.exec_driver_sql(
+                "ALTER TABLE tickets ADD COLUMN is_urgent BOOLEAN NOT NULL DEFAULT 0"
+            )
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_tickets_is_urgent ON tickets (is_urgent)"
+            )
+
+
 def init_db(database_url: str) -> sessionmaker:
     """Создаёт таблицы и возвращает фабрику сессий."""
     engine = create_engine(database_url)
     Base.metadata.create_all(bind=engine)
+    _ensure_sqlite_columns(engine)
     return create_session_factory(engine)
 
 

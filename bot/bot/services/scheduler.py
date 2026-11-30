@@ -11,7 +11,7 @@ from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy.orm import sessionmaker
 
-from bot.db.models import Ticket, TicketSubtask, User
+from bot.db.models import Ticket, TicketSubtask, User, UserRole
 from bot.keyboards.tickets import TicketCB
 from bot.services.automation_settings import load_automation_config
 from bot.services.handoff import (
@@ -159,7 +159,11 @@ async def job_urgency_scan() -> None:
         messages: list[tuple[Any, ...]] = []
         for ticket in urgent:
             key = urgency_target_key(ticket)
-            if not can_send_urgency(session, target_key=key):
+            if not can_send_urgency(
+                session,
+                target_key=key,
+                allow_off_hours=bool(ticket.is_urgent),
+            ):
                 continue
             text = format_urgency_message(ticket)
             record_notification(
@@ -172,6 +176,21 @@ async def job_urgency_scan() -> None:
                 duty is None or ticket.assignee_id != duty.id
             ):
                 targets.append(ticket.assignee)
+            # Ручной аларм — также старшим (могут забрать задачу)
+            if ticket.is_urgent:
+                seniors = (
+                    session.query(User)
+                    .filter(
+                        User.role == UserRole.SENIOR_TEACHER,
+                        User.active.is_(True),
+                    )
+                    .all()
+                )
+                seen_ids = {u.id for u in targets}
+                for senior in seniors:
+                    if senior.id not in seen_ids:
+                        targets.append(senior)
+                        seen_ids.add(senior.id)
             messages.append((targets, text, cfg.work_chat_id))
         session.commit()
 

@@ -32,6 +32,7 @@ def main_menu_keyboard(user: User) -> ReplyKeyboardMarkup:
                 KeyboardButton(text="Массовый перенос"),
             ]
         )
+        rows.append([KeyboardButton(text="🚨 Срочно сегодня")])
         rows.append(
             [
                 KeyboardButton(text="Увольнение"),
@@ -41,6 +42,7 @@ def main_menu_keyboard(user: User) -> ReplyKeyboardMarkup:
         rows.append(
             [
                 KeyboardButton(text="Активные заявки"),
+                KeyboardButton(text="🚨 Срочные"),
             ]
         )
         rows.append(
@@ -60,10 +62,17 @@ def main_menu_keyboard(user: User) -> ReplyKeyboardMarkup:
         )
         # Старший: увольнение / подбор замены из своего меню
         if user.role == UserRole.SENIOR_TEACHER:
+            rows.append([KeyboardButton(text="🚨 Срочно сегодня")])
             rows.append(
                 [
                     KeyboardButton(text="Увольнение"),
                     KeyboardButton(text="Подбор замены"),
+                ]
+            )
+            rows.append(
+                [
+                    KeyboardButton(text="Активные заявки"),
+                    KeyboardButton(text="🚨 Срочные"),
                 ]
             )
         rows.append([KeyboardButton(text="Найти заявку")])
