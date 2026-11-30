@@ -25,24 +25,24 @@ class TicketCB:
 
 
 def slot_mode_keyboard(*, show_back: bool = True) -> InlineKeyboardMarkup:
-    """Согласованный перенос vs ищем замену / время неизвестно."""
+    """Согласовано / нужно связаться с учеником / позже."""
     rows = [
         [
             InlineKeyboardButton(
-                text="✅ Уже согласовано — выбрать время",
+                text="✅ Уже согласовано",
                 callback_data=f"{TicketCB.SLOT}agreed",
             )
         ],
         [
             InlineKeyboardButton(
-                text="🔎 Ищем замену (время неизвестно)",
-                callback_data=f"{TicketCB.SLOT}search",
+                text="💬 Предложить ученику (ещё не согласовано)",
+                callback_data=f"{TicketCB.SLOT}later",
             )
         ],
         [
             InlineKeyboardButton(
-                text="💬 Предложить перенос позже",
-                callback_data=f"{TicketCB.SLOT}later",
+                text="🔎 Пока неизвестно / ищем",
+                callback_data=f"{TicketCB.SLOT}search",
             )
         ],
     ]

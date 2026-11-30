@@ -103,6 +103,26 @@ def test_create_permanent_ticket(session: Session, senior_user: User, curator_us
     assert ticket.assignee_id == curator_user.id
 
 
+def test_create_permanent_without_new_day(session: Session, curator_user: User):
+    """Ещё не согласовано: предложить ученику окна препода."""
+    ticket = create_ticket(
+        session,
+        creator=curator_user,
+        **_permanent_kwargs(
+            new_weekday=None,
+            lesson_time=None,
+            schedule_start_date=None,
+            comment="окна: вт/чт после 16:00",
+        ),
+    )
+    session.commit()
+    assert ticket.current_weekday == 2
+    assert ticket.new_weekday is None
+    assert ticket.lesson_time is None
+    assert ticket.comment == "окна: вт/чт после 16:00"
+    assert "предложить" in format_transfer_summary(ticket)
+
+
 def test_initial_states_map_to_status(session: Session, curator_user: User):
     t1 = create_ticket(
         session, creator=curator_user, **_one_time_kwargs(initial_state="not_written")

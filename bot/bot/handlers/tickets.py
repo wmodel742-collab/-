@@ -94,8 +94,8 @@ class CommentTicketFSM(StatesGroup):
     waiting_text = State()
 
 
-# Короткая форма: комментарий и «уже написали?» — позже с карточки.
-COMMON_TAIL = ("initiator", "preview")
+# «Уже написали?» — позже с карточки; комментарий — окошки препода / заметка.
+COMMON_TAIL = ("comment", "initiator", "preview")
 ONE_TIME_STEPS = (
     "teacher",
     "student_name",
@@ -107,11 +107,17 @@ PERMANENT_STEPS = (
     "teacher",
     "student_name",
     "current_weekday",
+    "slot_mode",
     "new_weekday",
     "lesson_time",
     "schedule_start_date",
     "nearest_lesson_date",
 ) + COMMON_TAIL
+
+# Шаги нового слота — только если уже согласовано
+_AGREED_ONLY_STEPS = frozenset(
+    {"new_datetime", "new_weekday", "lesson_time", "schedule_start_date"}
+)
 
 STEP_TO_STATE: dict[str, State] = {
     "choosing_type": CreateTicketFSM.choosing_type,
@@ -180,8 +186,8 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
         ),
         "comment": (
             "Комментарий (или «Пропустить»):\n"
-            "<i>Заметку о выбранной замене можно добавить позже кнопкой "
-            "«Заметка о замене» на карточке.</i>",
+            "Сюда можно вписать <b>окна, которые может предложить препод</b>, "
+            "и что нужно сказать ученику.",
             comment_keyboard(),
         ),
         "initial_state": (
@@ -215,11 +221,23 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
         )
         return
     if step == "slot_mode":
+        data = await state.get_data()
+        if data.get("ticket_type") == TicketType.PERMANENT.value:
+            text = (
+                "Новый день уже согласован с учеником?\n"
+                "• <b>Согласовано</b> — выберем новый день и время\n"
+                "• <b>Предложить ученику</b> — связаться и предложить окна\n"
+                "• <b>Пока неизвестно</b> — день ещё не выбран"
+            )
+        else:
+            text = (
+                "Новое время уже известно?\n"
+                "• <b>Согласовано</b> — препод договорился с учеником\n"
+                "• <b>Предложить ученику</b> — нужно связаться и предложить\n"
+                "• <b>Пока неизвестно / ищем</b> — слот ещё не найден"
+            )
         await message.answer(
-            "Новое время уже известно?\n"
-            "• <b>Согласовано</b> — препод договорился с учеником\n"
-            "• <b>Ищем замену</b> — число отмены есть, новое время пока нет\n"
-            "• <b>Позже</b> — предложим перенос, когда найдём слот",
+            text,
             parse_mode="HTML",
             reply_markup=slot_mode_keyboard(),
         )
@@ -272,16 +290,16 @@ def _steps_for(ticket_type: str) -> tuple[str, ...]:
     return PERMANENT_STEPS
 
 
+def _effective_steps(data: dict) -> list[str]:
+    steps = list(_steps_for(str(data["ticket_type"])))
+    if data.get("slot_mode") in {"search", "later"}:
+        steps = [s for s in steps if s not in _AGREED_ONLY_STEPS]
+    return steps
+
+
 async def _goto_next(message: Message, state: FSMContext, after_step: str) -> None:
     data = await state.get_data()
-    steps = list(_steps_for(str(data["ticket_type"])))
-    # После режима «ищем/позже» не спрашиваем новое время
-    if (
-        after_step == "slot_mode"
-        and data.get("slot_mode") in {"search", "later"}
-        and "new_datetime" in steps
-    ):
-        steps = [s for s in steps if s != "new_datetime"]
+    steps = _effective_steps(data)
     idx = steps.index(after_step)
     if idx + 1 >= len(steps):
         await _prompt_step(message, state, "preview")
@@ -383,14 +401,7 @@ async def go_back(callback: CallbackQuery, state: FSMContext, db_user: User) -> 
             )
         return
 
-    steps = list(_steps_for(str(ticket_type)))
-    # Если новое время пропустили — «Назад» с инициатора к режиму слота
-    if (
-        current == "initiator"
-        and "slot_mode" in steps
-        and data.get("slot_mode") in {"search", "later"}
-    ):
-        steps = [s for s in steps if s != "new_datetime"]
+    steps = _effective_steps({**data, "ticket_type": ticket_type})
     if current not in steps:
         await callback.answer()
         return
@@ -637,7 +648,11 @@ async def step_slot_mode(callback: CallbackQuery, state: FSMContext) -> None:
         return
     updates: dict = {"slot_mode": mode}
     if mode != "agreed":
+        # Новое расписание ещё не выбрано — предложим ученику / ищем
         updates["new_datetime"] = ""
+        updates["new_weekday"] = None
+        updates["lesson_time"] = ""
+        updates["schedule_start_date"] = None
     await state.update_data(**updates)
     await callback.answer()
     if callback.message:

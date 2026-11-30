@@ -71,9 +71,11 @@ def format_transfer_summary(ticket: Ticket) -> str:
         return f"{was} → {became}"
     if ticket.ticket_type == TicketType.PERMANENT:
         cur = WEEKDAY_LABELS_RU.get(ticket.current_weekday or 0, "—")
-        new = WEEKDAY_LABELS_RU.get(ticket.new_weekday or 0, "—")
-        time_s = ticket.lesson_time or "—"
-        return f"{cur} → {new}, {time_s}"
+        new = WEEKDAY_LABELS_RU.get(ticket.new_weekday or 0, "предложить ученику")
+        time_s = ticket.lesson_time or ""
+        if time_s:
+            return f"{cur} → {new}, {time_s}"
+        return f"{cur} → {new}"
     if ticket.ticket_type == TicketType.MASS:
         return ticket.absence_period or ticket.reason or "массовый перенос"
     from bot.db.models import REPLACEMENT_TICKET_TYPES
@@ -137,16 +139,15 @@ def create_ticket(
             raise ValueError("Для разового переноса укажите исходное время занятия.")
         # Новое время опционально: иногда ищем замену / слот, а не согласованный перенос
     elif ticket_type == TicketType.PERMANENT:
-        if current_weekday is None or new_weekday is None:
-            raise ValueError("Для постоянного переноса укажите текущий и новый день недели.")
-        if not (1 <= current_weekday <= 7 and 1 <= new_weekday <= 7):
-            raise ValueError("День недели должен быть от 1 (пн) до 7 (вс).")
-        if not (lesson_time or "").strip():
-            raise ValueError("Для постоянного переноса укажите время занятия.")
-        if schedule_start_date is None or nearest_lesson_date is None:
+        if current_weekday is None or not (1 <= current_weekday <= 7):
+            raise ValueError("Для постоянного переноса укажите текущий день недели.")
+        # Новый день/время опциональны: часто нужно сначала предложить ученику
+        if new_weekday is not None and not (1 <= new_weekday <= 7):
+            raise ValueError("Новый день недели должен быть от 1 (пн) до 7 (вс).")
+        if nearest_lesson_date is None:
             raise ValueError(
-                "Для постоянного переноса нужны дата начала нового расписания "
-                "и дата ближайшего затронутого занятия."
+                "Укажите дату ближайшего затронутого занятия "
+                "(для срочных напоминаний)."
             )
 
     if assignee is None:
@@ -677,17 +678,21 @@ def ticket_payload_from_fsm(data: dict[str, Any]) -> dict[str, Any]:
         payload["new_datetime"] = (data.get("new_datetime") or "").strip() or None
     else:
         payload["current_weekday"] = int(data["current_weekday"])
-        payload["new_weekday"] = int(data["new_weekday"])
-        payload["lesson_time"] = data["lesson_time"]
-        payload["schedule_start_date"] = (
-            data["schedule_start_date"]
-            if isinstance(data["schedule_start_date"], date)
-            else parse_date_ru(str(data["schedule_start_date"]))
-        )
+        raw_new = data.get("new_weekday")
+        payload["new_weekday"] = int(raw_new) if raw_new not in (None, "") else None
+        payload["lesson_time"] = (data.get("lesson_time") or "").strip() or None
+        start_raw = data.get("schedule_start_date")
+        if start_raw in (None, ""):
+            payload["schedule_start_date"] = None
+        elif isinstance(start_raw, date):
+            payload["schedule_start_date"] = start_raw
+        else:
+            payload["schedule_start_date"] = parse_date_ru(str(start_raw))
+        nearest_raw = data["nearest_lesson_date"]
         payload["nearest_lesson_date"] = (
-            data["nearest_lesson_date"]
-            if isinstance(data["nearest_lesson_date"], date)
-            else parse_date_ru(str(data["nearest_lesson_date"]))
+            nearest_raw
+            if isinstance(nearest_raw, date)
+            else parse_date_ru(str(nearest_raw))
         )
     return payload
 
@@ -713,22 +718,44 @@ def format_preview_from_fsm(data: dict[str, Any]) -> str:
         extra = f" ({mode_ru})" if mode_ru else ""
         lines.append(f"Перенос: {data['original_datetime']} → {new_dt}{extra}")
     else:
-        cur = WEEKDAY_LABELS_RU.get(int(data["current_weekday"]), str(data["current_weekday"]))
-        new = WEEKDAY_LABELS_RU.get(int(data["new_weekday"]), str(data["new_weekday"]))
-        start = data["schedule_start_date"]
-        nearest = data["nearest_lesson_date"]
+        cur = WEEKDAY_LABELS_RU.get(
+            int(data["current_weekday"]), str(data["current_weekday"])
+        )
+        raw_new = data.get("new_weekday")
+        if raw_new in (None, ""):
+            mode = data.get("slot_mode")
+            mode_ru = {
+                "search": "пока неизвестно",
+                "later": "предложить ученику",
+            }.get(str(mode or ""), "ещё не согласовано")
+            new = mode_ru
+            time_s = ""
+        else:
+            new = WEEKDAY_LABELS_RU.get(int(raw_new), str(raw_new))
+            time_s = (data.get("lesson_time") or "").strip()
+        if time_s:
+            lines.append(f"Перенос: {cur} → {new}, {time_s}")
+        else:
+            lines.append(f"Перенос: {cur} → {new}")
+        start = data.get("schedule_start_date")
+        nearest = data.get("nearest_lesson_date")
         if isinstance(start, date):
             start = start.strftime("%d.%m.%Y")
+        elif start:
+            start = str(start)
         if isinstance(nearest, date):
             nearest = nearest.strftime("%d.%m.%Y")
-        lines.append(f"Перенос: {cur} → {new}, {data['lesson_time']}")
-        lines.append(f"Старт нового расписания: {start}")
-        lines.append(f"Ближайшее занятие: {nearest}")
+        elif nearest:
+            nearest = str(nearest)
+        if start:
+            lines.append(f"Старт нового расписания: {start}")
+        if nearest:
+            lines.append(f"Ближайшее занятие: {nearest}")
     lines.append(f"Инициатор: {TICKET_INITIATOR_LABELS_RU[initiator]}")
     if initial and initial != "not_written":
         lines.append(
             f"Начальное состояние: {INITIAL_STATE_LABELS_RU.get(initial, initial)}"
         )
     if data.get("comment"):
-        lines.append(f"📌 Заметка о замене / для куратора: {data['comment']}")
+        lines.append(f"📌 Окна / комментарий: {data['comment']}")
     return "\n".join(lines)
