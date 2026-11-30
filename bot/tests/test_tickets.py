@@ -55,8 +55,9 @@ def _permanent_kwargs(**overrides):
         student_external_id="STU-202",
         initiator=TicketInitiator.STUDENT_PARENT,
         current_weekday=2,
+        original_datetime="14:00",  # время изначального урока
         new_weekday=4,
-        lesson_time="15:30",
+        lesson_time="15:30",  # новое время
         schedule_start_date=date(2026, 12, 1),
         nearest_lesson_date=date(2026, 11, 25),
         initial_state="not_written",
@@ -96,9 +97,12 @@ def test_create_permanent_ticket(session: Session, senior_user: User, curator_us
 
     assert ticket.ticket_type == TicketType.PERMANENT
     assert ticket.current_weekday == 2
+    assert ticket.original_datetime == "14:00"
     assert ticket.new_weekday == 4
     assert ticket.lesson_time == "15:30"
     assert ticket.schedule_start_date == date(2026, 12, 1)
+    assert "14:00" in format_transfer_summary(ticket)
+    assert "15:30" in format_transfer_summary(ticket)
     # старший → дежурный куратор (первый активный)
     assert ticket.assignee_id == curator_user.id
 
@@ -117,10 +121,13 @@ def test_create_permanent_without_new_day(session: Session, curator_user: User):
     )
     session.commit()
     assert ticket.current_weekday == 2
+    assert ticket.original_datetime == "14:00"
     assert ticket.new_weekday is None
     assert ticket.lesson_time is None
     assert ticket.comment == "окна: вт/чт после 16:00"
-    assert "предложить" in format_transfer_summary(ticket)
+    summary = format_transfer_summary(ticket)
+    assert "14:00" in summary
+    assert "предложить" in summary
 
 
 def test_initial_states_map_to_status(session: Session, curator_user: User):

@@ -152,6 +152,6 @@ def time_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def lesson_time_only_keyboard() -> InlineKeyboardMarkup:
-    """Время для постоянного переноса (поле lesson_time)."""
-    return time_keyboard("lessont")
+def lesson_time_only_keyboard(field: str = "lessont") -> InlineKeyboardMarkup:
+    """Время для постоянного переноса (lessont = новое, curlessont = исходное)."""
+    return time_keyboard(field)

@@ -80,8 +80,9 @@ class CreateTicketFSM(StatesGroup):
     new_datetime = State()
     # permanent
     current_weekday = State()
+    current_lesson_time = State()
     new_weekday = State()
-    lesson_time = State()
+    lesson_time = State()  # новое время (если уже согласовано)
     schedule_start_date = State()
     nearest_lesson_date = State()
     # common
@@ -112,6 +113,7 @@ PERMANENT_STEPS = (
     "teacher",
     "student_name",
     "current_weekday",
+    "current_lesson_time",
     "slot_mode",
     "new_weekday",
     "lesson_time",
@@ -127,6 +129,7 @@ URGENT_STEPS = (
 ) + COMMON_TAIL
 
 # Шаги нового слота — только если уже согласовано
+# (current_lesson_time всегда спрашиваем — это исходное время)
 _AGREED_ONLY_STEPS = frozenset(
     {"new_datetime", "new_weekday", "lesson_time", "schedule_start_date"}
 )
@@ -140,6 +143,7 @@ STEP_TO_STATE: dict[str, State] = {
     "slot_mode": CreateTicketFSM.slot_mode,
     "new_datetime": CreateTicketFSM.new_datetime,
     "current_weekday": CreateTicketFSM.current_weekday,
+    "current_lesson_time": CreateTicketFSM.current_lesson_time,
     "new_weekday": CreateTicketFSM.new_weekday,
     "lesson_time": CreateTicketFSM.lesson_time,
     "schedule_start_date": CreateTicketFSM.schedule_start_date,
@@ -255,21 +259,27 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
             reply_markup=date_calendar_keyboard("orig", today.year, today.month),
         )
         return
+    if step == "current_lesson_time":
+        await state.update_data(dtp_field="curlessont")
+        await message.answer(
+            "Выберите <b>время текущего (изначального) урока</b>:",
+            parse_mode="HTML",
+            reply_markup=lesson_time_only_keyboard("curlessont"),
+        )
+        return
     if step == "slot_mode":
         data = await state.get_data()
         if data.get("ticket_type") == TicketType.PERMANENT.value:
             text = (
                 "Новый день уже согласован с учеником?\n"
                 "• <b>Согласовано</b> — выберем новый день и время\n"
-                "• <b>Предложить ученику</b> — связаться и предложить окна\n"
-                "• <b>Пока неизвестно</b> — день ещё не выбран"
+                "• <b>Ещё не согласовано</b> — связаться и предложить окна"
             )
         else:
             text = (
                 "Новое время уже известно?\n"
                 "• <b>Согласовано</b> — препод договорился с учеником\n"
-                "• <b>Предложить ученику</b> — нужно связаться и предложить\n"
-                "• <b>Пока неизвестно / ищем</b> — слот ещё не найден"
+                "• <b>Ещё не согласовано</b> — связаться и предложить / слот ещё ищем"
             )
         await message.answer(
             text,
@@ -289,9 +299,9 @@ async def _prompt_step(message: Message, state: FSMContext, step: str) -> None:
     if step == "lesson_time":
         await state.update_data(dtp_field="lessont")
         await message.answer(
-            "Выберите <b>время</b> занятия:",
+            "Выберите <b>новое время</b> занятия:",
             parse_mode="HTML",
-            reply_markup=lesson_time_only_keyboard(),
+            reply_markup=lesson_time_only_keyboard("lessont"),
         )
         return
     if step == "schedule_start_date":
@@ -547,14 +557,17 @@ async def step_student_name(message: Message, state: FSMContext) -> None:
 
 _DTP_DATETIME = frozenset({"orig", "newdt"})
 _DTP_DATE_ONLY = frozenset({"ssd", "nld"})
-_DTP_TIME_ONLY = frozenset({"lessont"})
-_DTP_TICKET_FIELDS = frozenset({"orig", "newdt", "ssd", "nld", "lessont"})
+_DTP_TIME_ONLY = frozenset({"lessont", "curlessont"})
+_DTP_TICKET_FIELDS = frozenset(
+    {"orig", "newdt", "ssd", "nld", "lessont", "curlessont"}
+)
 _DTP_FIELD_STEP = {
     "orig": "original_datetime",
     "newdt": "new_datetime",
     "ssd": "schedule_start_date",
     "nld": "nearest_lesson_date",
     "lessont": "lesson_time",
+    "curlessont": "current_lesson_time",
 }
 
 
@@ -672,9 +685,11 @@ async def dtp_time(
     data = await state.get_data()
 
     if dtp_field in _DTP_TIME_ONLY:
-        await state.update_data(lesson_time=hhmm)
+        step = _DTP_FIELD_STEP[dtp_field]
+        key = "lesson_time" if dtp_field == "lessont" else "current_lesson_time"
+        await state.update_data(**{key: hhmm})
         await callback.answer(hhmm)
-        await _goto_next(callback.message, state, "lesson_time")
+        await _goto_next(callback.message, state, step)
         return
 
     if dtp_field not in _DTP_DATETIME:
@@ -715,7 +730,8 @@ async def dtp_manual(
         "newdt": "Введите новое время текстом\n(например: 21.11.2026 16:00):",
         "ssd": "Введите дату начала расписания (ДД.ММ.ГГГГ):",
         "nld": "Введите дату ближайшего занятия (ДД.ММ.ГГГГ):",
-        "lessont": "Введите время занятия (например 14:00):",
+        "lessont": "Введите новое время занятия (например 14:00):",
+        "curlessont": "Введите время текущего урока (например 14:00):",
     }
     text = hints.get(dtp_field, "Введите значение текстом:")
     await state.update_data(dtp_field=dtp_field, dtp_pending_date=None)
@@ -739,12 +755,16 @@ async def step_original_dt(message: Message, state: FSMContext) -> None:
 @router.callback_query(CreateTicketFSM.slot_mode, F.data.startswith(TicketCB.SLOT))
 async def step_slot_mode(callback: CallbackQuery, state: FSMContext) -> None:
     mode = (callback.data or "").removeprefix(TicketCB.SLOT)
+    # search оставлен для совместимости со старыми кнопками (= later)
     if mode not in {"agreed", "search", "later"}:
         await callback.answer("Неизвестный вариант", show_alert=True)
         return
+    if mode == "search":
+        mode = "later"
     updates: dict = {"slot_mode": mode}
     if mode != "agreed":
-        # Новое расписание ещё не выбрано — предложим ученику / ищем
+        # Новое расписание ещё не выбрано — предложим ученику
+        # current_lesson_time / исходное время не трогаем
         updates["new_datetime"] = ""
         updates["new_weekday"] = None
         updates["lesson_time"] = ""
@@ -817,11 +837,21 @@ async def step_new_weekday_text(message: Message, state: FSMContext) -> None:
     await _goto_next(message, state, "new_weekday")
 
 
+@router.message(CreateTicketFSM.current_lesson_time)
+async def step_current_lesson_time(message: Message, state: FSMContext) -> None:
+    value = (message.text or "").strip()
+    if len(value) < 1:
+        await message.answer("Укажите время текущего урока.")
+        return
+    await state.update_data(current_lesson_time=value)
+    await _goto_next(message, state, "current_lesson_time")
+
+
 @router.message(CreateTicketFSM.lesson_time)
 async def step_lesson_time(message: Message, state: FSMContext) -> None:
     value = (message.text or "").strip()
     if len(value) < 1:
-        await message.answer("Укажите время.")
+        await message.answer("Укажите новое время.")
         return
     await state.update_data(lesson_time=value)
     await _goto_next(message, state, "lesson_time")

@@ -71,11 +71,15 @@ def format_transfer_summary(ticket: Ticket) -> str:
         return f"{was} → {became}"
     if ticket.ticket_type == TicketType.PERMANENT:
         cur = WEEKDAY_LABELS_RU.get(ticket.current_weekday or 0, "—")
+        # original_datetime для постоянного = время текущего урока (ЧЧ:ММ)
+        cur_time = (ticket.original_datetime or "").strip()
+        was = f"{cur} {cur_time}".strip() if cur_time else cur
         new = WEEKDAY_LABELS_RU.get(ticket.new_weekday or 0, "предложить ученику")
-        time_s = ticket.lesson_time or ""
-        if time_s:
-            return f"{cur} → {new}, {time_s}"
-        return f"{cur} → {new}"
+        new_time = (ticket.lesson_time or "").strip()
+        if ticket.new_weekday is None:
+            return f"{was} → предложить ученику"
+        became = f"{new} {new_time}".strip() if new_time else new
+        return f"{was} → {became}"
     if ticket.ticket_type == TicketType.MASS:
         return ticket.absence_period or ticket.reason or "массовый перенос"
     from bot.db.models import REPLACEMENT_TICKET_TYPES
@@ -765,6 +769,9 @@ def ticket_payload_from_fsm(data: dict[str, Any]) -> dict[str, Any]:
         payload["new_datetime"] = (data.get("new_datetime") or "").strip() or None
     else:
         payload["current_weekday"] = int(data["current_weekday"])
+        # Время изначального урока храним в original_datetime (ЧЧ:ММ)
+        cur_time = (data.get("current_lesson_time") or data.get("original_datetime") or "").strip()
+        payload["original_datetime"] = cur_time or None
         raw_new = data.get("new_weekday")
         payload["new_weekday"] = int(raw_new) if raw_new not in (None, "") else None
         payload["lesson_time"] = (data.get("lesson_time") or "").strip() or None
@@ -811,8 +818,8 @@ def format_preview_from_fsm(data: dict[str, Any]) -> str:
         mode = data.get("slot_mode")
         mode_ru = {
             "agreed": "согласовано",
-            "search": "ищем замену",
-            "later": "предложим позже",
+            "search": "ещё не согласовано",
+            "later": "ещё не согласовано",
         }.get(str(mode or ""), "")
         extra = f" ({mode_ru})" if mode_ru else ""
         lines.append(f"Перенос: {data['original_datetime']} → {new_dt}{extra}")
@@ -820,22 +827,16 @@ def format_preview_from_fsm(data: dict[str, Any]) -> str:
         cur = WEEKDAY_LABELS_RU.get(
             int(data["current_weekday"]), str(data["current_weekday"])
         )
+        cur_time = (data.get("current_lesson_time") or "").strip()
+        was = f"{cur} {cur_time}".strip() if cur_time else cur
         raw_new = data.get("new_weekday")
         if raw_new in (None, ""):
-            mode = data.get("slot_mode")
-            mode_ru = {
-                "search": "пока неизвестно",
-                "later": "предложить ученику",
-            }.get(str(mode or ""), "ещё не согласовано")
-            new = mode_ru
-            time_s = ""
+            lines.append(f"Перенос: {was} → предложить ученику")
         else:
             new = WEEKDAY_LABELS_RU.get(int(raw_new), str(raw_new))
             time_s = (data.get("lesson_time") or "").strip()
-        if time_s:
-            lines.append(f"Перенос: {cur} → {new}, {time_s}")
-        else:
-            lines.append(f"Перенос: {cur} → {new}")
+            became = f"{new} {time_s}".strip() if time_s else new
+            lines.append(f"Перенос: {was} → {became}")
         start = data.get("schedule_start_date")
         nearest = data.get("nearest_lesson_date")
         if isinstance(start, date):
