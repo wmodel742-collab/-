@@ -445,6 +445,66 @@ def month_duty_map(
     return result
 
 
+def format_cycle_summary(
+    session: Session,
+    on_date: date | None = None,
+    *,
+    html: bool = True,
+) -> str:
+    """Кратко: текущая пара цикла и кто дежурит сегодня."""
+    day = on_date if on_date is not None else school_today(session)
+    cycle = get_cycle_for_date(session, day)
+    today_info = get_duty_info(session, day)
+    curators = list_active_curators(session)
+    b, be = ("<b>", "</b>") if html else ("", "")
+    lines: list[str] = []
+    if cycle is not None:
+        first = cycle.first_curator.name if cycle.first_curator else "?"
+        second = cycle.second_curator.name if cycle.second_curator else "?"
+        lines.append(
+            f"Цикл 2/2 с {cycle.effective_from.strftime('%d.%m.%Y')}: "
+            f"{b}{first}{be} (2 дня) → {b}{second}{be} (2 дня) → снова…"
+        )
+    elif len(curators) < 2:
+        lines.append(
+            "Цикл 2/2 ещё не задан: нужно минимум <b>2 активных куратора</b> "
+            "в «Управление сотрудниками» (например Ксения и Юлия), "
+            "затем «Задать цикл 2/2»."
+            if html
+            else (
+                "Цикл 2/2 ещё не задан: нужно минимум 2 активных куратора "
+                "в «Управление сотрудниками» (например Ксения и Юлия), "
+                "затем «Задать цикл 2/2»."
+            )
+        )
+    else:
+        names = ", ".join(c.name for c in curators[:4])
+        lines.append(
+            f"Цикл 2/2 ещё не задан. Кураторы есть ({names}) — "
+            f"нажмите «Задать цикл 2/2»."
+        )
+    if today_info:
+        src = "разовая подмена" if today_info.from_override else "по циклу"
+        lines.append(
+            f"Сегодня ({day.strftime('%d.%m.%Y')}): "
+            f"{b}{today_info.curator.name}{be} — {src}"
+        )
+    else:
+        lines.append(f"Сегодня ({day.strftime('%d.%m.%Y')}): дежурный не задан.")
+    return "\n".join(lines)
+
+
+def format_manage_hub(session: Session) -> str:
+    """Стартовый экран настройки графика дежурного для админа."""
+    return (
+        "🗓 <b>График дежурного</b>\n\n"
+        f"{format_cycle_summary(session)}\n\n"
+        "Выберите действие ниже.\n"
+        "• Сначала обычно «Задать цикл 2/2» (Ксения / Юлия).\n"
+        "• Календарь — посмотреть, кто в какой день (* = разовая подмена)."
+    )
+
+
 def format_month_calendar(
     session: Session,
     year: int,
@@ -458,10 +518,13 @@ def format_month_calendar(
     today = school_today(session)
     duties = month_duty_map(session, year, month)
 
+    title = "📅 График дежурного" if manage else "📅 График кураторов"
     lines = [
-        f"📅 {MONTH_NAMES_RU[month]} {year}",
-        f"Часовой пояс школы: {tz_name}",
-        f"Рабочие часы: {work_start.strftime('%H:%M')}–{work_end.strftime('%H:%M')}",
+        f"{title} — {MONTH_NAMES_RU[month]} {year}",
+        (
+            f"Часовой пояс: {tz_name} · "
+            f"смена {work_start.strftime('%H:%M')}–{work_end.strftime('%H:%M')}"
+        ),
         "",
         "Пн Вт Ср Чт Пт Сб Вс",
     ]
@@ -481,32 +544,23 @@ def format_month_calendar(
                 cells.append(f"[{day.day:02d}{mark}]")
             else:
                 cells.append(f"{day.day:02d}{mark}")
-        # уплотняем: день+инициалы
         lines.append(" ".join(f"{c:>6}" for c in cells))
 
-    today_info = get_duty_info(session, today)
     lines.append("")
-    if today_info:
-        src = "подмена" if today_info.from_override else "цикл"
-        lines.append(
-            f"Сегодня ({today.strftime('%d.%m.%Y')}): "
-            f"{today_info.curator.name} ({src})"
-        )
-    else:
-        lines.append(
-            f"Сегодня ({today.strftime('%d.%m.%Y')}): дежурный не задан "
-            "(добавьте кураторов Ксения и Юлия или настройте цикл)."
-        )
-    lines.append("* — разовая подмена (общий график 2/2 не сбивается)")
+    lines.append(format_cycle_summary(session, today, html=False))
+    lines.append("* — разовая подмена (цикл 2/2 не сбивается)")
     if manage:
         lines.extend(
             [
                 "",
-                "Подсказки:",
-                "• Нажмите день — выбрать, кто дежурит",
-                "• «Поменять смены» — два дня местами",
-                "• «Новый цикл 2/2» — с выбранной даты",
+                "Нажмите день в кнопках ниже, чтобы назначить дежурного.",
+                "Или вернитесь «К действиям» для обмена дней / нового цикла.",
             ]
+        )
+    else:
+        lines.append(
+            "Настройка: админ → меню «График дежурного» "
+            "(или «Управление графиком»)."
         )
     return "\n".join(lines)
 

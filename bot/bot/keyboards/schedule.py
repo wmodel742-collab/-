@@ -1,4 +1,4 @@
-"""Клавиатуры календаря и управления графиком кураторов."""
+"""Клавиатуры календаря и управления графиком дежурного."""
 
 from __future__ import annotations
 
@@ -19,16 +19,74 @@ class SchedCB:
     DAY = "sch:d:"  # sch:d:YYYY-MM-DD:v|m
     SET = "sch:set:"  # sch:set:YYYY-MM-DD:userId
     RST = "sch:rst:"  # sch:rst:YYYY-MM-DD
-    SWAP = "sch:sw:"  # sch:sw:start | sch:sw:YYYY-MM-DD
-    CYC = "sch:cyc:"  # sch:cyc:start | sch:cyc:YYYY-MM-DD | sch:cyc:u:userId
+    SWAP = "sch:sw:"  # sch:sw:start | sch:sw:YYYY-MM-DD | sch:sw:ok:A:B
+    CYC = "sch:cyc:"  # sch:cyc:start | date | u: | u2: | ok:...
     BACK = "sch:back:"  # sch:back:YYYY-MM:v|m
     TODAY = "sch:td:"  # sch:td:v|m
     HELP = "sch:help"
+    HUB = "sch:hub"
+    CAL = "sch:cal"  # открыть календарь из хаба
     CANCEL = "sch:x"
+    ABORT = "sch:abort"  # отмена пошагового действия → хаб
 
 
 def _mode_flag(manage: bool) -> str:
     return "m" if manage else "v"
+
+
+def manage_hub_keyboard(*, need_curators: bool = False) -> InlineKeyboardMarkup:
+    """Главное меню настройки графика дежурного (для админа)."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if need_curators:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="👥 Сначала добавить кураторов",
+                    callback_data="emp:list",
+                )
+            ]
+        )
+    rows.extend(
+        [
+            [
+                InlineKeyboardButton(
+                    text="📐 Задать цикл 2/2 с даты",
+                    callback_data=f"{SchedCB.CYC}start",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📅 Открыть календарь",
+                    callback_data=SchedCB.CAL,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="👤 Назначить дежурного на день",
+                    callback_data=f"{SchedCB.DAY}pick",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔄 Поменять два дня местами",
+                    callback_data=f"{SchedCB.SWAP}start",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❓ Как это работает",
+                    callback_data=SchedCB.HELP,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="◀️ В меню",
+                    callback_data="menu:home",
+                )
+            ],
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def month_nav_keyboard(
@@ -36,6 +94,7 @@ def month_nav_keyboard(
     month: int,
     *,
     manage: bool = False,
+    pick_mode: str | None = None,
 ) -> InlineKeyboardMarkup:
     flag = _mode_flag(manage)
     prev_y, prev_m = shift_month(year, month, -1)
@@ -56,19 +115,36 @@ def month_nav_keyboard(
             ),
         ]
     ]
-    if manage:
+    if manage and pick_mode:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="❓ Как пользоваться",
-                    callback_data=f"{SchedCB.HELP}",
+                    text="❌ Отменить действие",
+                    callback_data=SchedCB.ABORT,
+                )
+            ]
+        )
+    elif manage:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🏠 К действиям",
+                    callback_data=SchedCB.HUB,
                 )
             ]
         )
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="🔄 Поменять смены местами",
+                    text="👤 Назначить на день",
+                    callback_data=f"{SchedCB.DAY}pick",
+                )
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔄 Поменять два дня",
                     callback_data=f"{SchedCB.SWAP}start",
                 )
             ]
@@ -78,6 +154,14 @@ def month_nav_keyboard(
                 InlineKeyboardButton(
                     text="📐 Новый цикл 2/2",
                     callback_data=f"{SchedCB.CYC}start",
+                )
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="❓ Справка",
+                    callback_data=SchedCB.HELP,
                 )
             ]
         )
@@ -99,8 +183,9 @@ def month_days_keyboard(
     *,
     manage: bool = False,
     pick_mode: str | None = None,
+    today: date | None = None,
 ) -> InlineKeyboardMarkup:
-    """Сетка дней месяца. pick_mode: None | 'swap' | 'cycle'."""
+    """Сетка дней месяца. pick_mode: None | 'swap' | 'cycle' | 'day'."""
     flag = _mode_flag(manage)
     rows: list[list[InlineKeyboardButton]] = []
     header = [
@@ -113,7 +198,7 @@ def month_days_keyboard(
         row: list[InlineKeyboardButton] = []
         for day in week:
             if day.month != month:
-                row.append(InlineKeyboardButton(text=" ", callback_data=SchedCB.CANCEL))
+                row.append(InlineKeyboardButton(text="·", callback_data=SchedCB.CANCEL))
                 continue
             info = duties.get(day)
             label = f"{day.day}"
@@ -122,10 +207,14 @@ def month_days_keyboard(
                 label = f"{day.day}{mark}"
                 if info.from_override:
                     label += "*"
+            if today is not None and day == today:
+                label = f"[{label}]"
             if pick_mode == "swap":
                 cb = f"{SchedCB.SWAP}{day.isoformat()}"
             elif pick_mode == "cycle":
                 cb = f"{SchedCB.CYC}{day.isoformat()}"
+            elif pick_mode == "day":
+                cb = f"{SchedCB.DAY}{day.isoformat()}:{flag}"
             elif manage:
                 cb = f"{SchedCB.DAY}{day.isoformat()}:{flag}"
             else:
@@ -133,35 +222,58 @@ def month_days_keyboard(
             row.append(InlineKeyboardButton(text=label, callback_data=cb))
         rows.append(row)
 
-    rows.extend(month_nav_keyboard(year, month, manage=manage).inline_keyboard)
+    rows.extend(
+        month_nav_keyboard(
+            year, month, manage=manage, pick_mode=pick_mode
+        ).inline_keyboard
+    )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def day_manage_keyboard(on_date: date, curators: list[User]) -> InlineKeyboardMarkup:
+def day_manage_keyboard(
+    on_date: date,
+    curators: list[User],
+    *,
+    current_id: int | None = None,
+    has_override: bool = False,
+) -> InlineKeyboardMarkup:
     iso = on_date.isoformat()
     rows: list[list[InlineKeyboardButton]] = []
     for curator in curators:
+        if current_id is not None and curator.id == current_id:
+            text = f"● Сейчас дежурит: {curator.name}"
+        else:
+            text = f"Назначить: {curator.name}"
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"✅ Дежурит: {curator.name}",
+                    text=text,
                     callback_data=f"{SchedCB.SET}{iso}:{curator.id}",
+                )
+            ]
+        )
+    if has_override:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="↩ Убрать подмену (как по циклу 2/2)",
+                    callback_data=f"{SchedCB.RST}{iso}",
                 )
             ]
         )
     rows.append(
         [
             InlineKeyboardButton(
-                text="↩ Как по графику 2/2",
-                callback_data=f"{SchedCB.RST}{iso}",
+                text="◀️ Назад к календарю",
+                callback_data=f"{SchedCB.BACK}{on_date.year:04d}-{on_date.month:02d}:m",
             )
         ]
     )
     rows.append(
         [
             InlineKeyboardButton(
-                text="◀️ Назад к календарю",
-                callback_data=f"{SchedCB.BACK}{on_date.year:04d}-{on_date.month:02d}:m",
+                text="🏠 К действиям",
+                callback_data=SchedCB.HUB,
             )
         ]
     )
@@ -171,7 +283,7 @@ def day_manage_keyboard(on_date: date, curators: list[User]) -> InlineKeyboardMa
 def cycle_first_curator_keyboard(
     on_date: date, curators: list[User]
 ) -> InlineKeyboardMarkup:
-    """Выбор первого куратора нового цикла (второй — оставшийся из пары / следующий)."""
+    """Выбор первого куратора нового цикла."""
     rows: list[list[InlineKeyboardButton]] = []
     for curator in curators:
         rows.append(
@@ -186,21 +298,91 @@ def cycle_first_curator_keyboard(
         [
             InlineKeyboardButton(
                 text="❌ Отмена",
-                callback_data=f"{SchedCB.BACK}{on_date.year:04d}-{on_date.month:02d}:m",
+                callback_data=SchedCB.ABORT,
             )
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def cancel_schedule_keyboard(year: int, month: int, *, manage: bool) -> InlineKeyboardMarkup:
-    flag = _mode_flag(manage)
+def cycle_second_curator_keyboard(
+    on_date: date, first: User, others: list[User]
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for curator in others:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"Следующие 2 дня: {curator.name}",
+                    callback_data=(
+                        f"{SchedCB.CYC}u2:{on_date.isoformat()}:"
+                        f"{first.id}:{curator.id}"
+                    ),
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="❌ Отмена",
+                callback_data=SchedCB.ABORT,
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def confirm_swap_keyboard(day_a: date, day_b: date) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Подтвердить обмен",
+                    callback_data=(
+                        f"{SchedCB.SWAP}ok:{day_a.isoformat()}:{day_b.isoformat()}"
+                    ),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Отмена",
+                    callback_data=SchedCB.ABORT,
+                )
+            ],
+        ]
+    )
+
+
+def confirm_cycle_keyboard(
+    on_date: date, first_id: int, second_id: int
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Подтвердить новый цикл",
+                    callback_data=(
+                        f"{SchedCB.CYC}ok:{on_date.isoformat()}:{first_id}:{second_id}"
+                    ),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Отмена",
+                    callback_data=SchedCB.ABORT,
+                )
+            ],
+        ]
+    )
+
+
+def cancel_schedule_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="❌ Отмена",
-                    callback_data=f"{SchedCB.BACK}{year:04d}-{month:02d}:{flag}",
+                    callback_data=SchedCB.ABORT,
                 )
             ]
         ]

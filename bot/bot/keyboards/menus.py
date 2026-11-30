@@ -72,7 +72,7 @@ def main_menu_keyboard(user: User) -> ReplyKeyboardMarkup:
         rows.append(
             [
                 KeyboardButton(text="Статистика"),
-                KeyboardButton(text="Управление графиком"),
+                KeyboardButton(text="График дежурного"),
             ]
         )
         rows.append(

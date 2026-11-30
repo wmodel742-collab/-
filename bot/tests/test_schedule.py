@@ -246,6 +246,61 @@ def test_shift_month_across_year():
     assert schedule_service.shift_month(2027, 1, -1) == (2026, 12)
 
 
+def test_manage_hub_and_cycle_summary(
+    session: Session, seeded_cycle: ScheduleCycle, ksenia: User, yulia: User
+):
+    _ = seeded_cycle
+    hub = schedule_service.format_manage_hub(session)
+    assert "График дежурного" in hub
+    assert "Ксения" in hub and "Юлия" in hub
+    assert "Цикл 2/2" in hub
+
+    summary = schedule_service.format_cycle_summary(
+        session, date(2026, 11, 19), html=False
+    )
+    assert "Ксения" in summary
+    assert "Юлия" in summary
+
+
+def test_day_manage_keyboard_hides_reset_without_override(
+    session: Session, seeded_cycle: ScheduleCycle, ksenia: User, yulia: User
+):
+    from bot.keyboards.schedule import day_manage_keyboard, manage_hub_keyboard
+
+    _ = seeded_cycle
+    on_date = date(2026, 11, 18)
+    kb = day_manage_keyboard(
+        on_date,
+        [ksenia, yulia],
+        current_id=ksenia.id,
+        has_override=False,
+    )
+    texts = [btn.text for row in kb.inline_keyboard for btn in row]
+    assert any(t.startswith("● Сейчас дежурит") for t in texts)
+    assert any(t.startswith("Назначить:") for t in texts)
+    assert not any("Убрать подмену" in (t or "") for t in texts)
+
+    kb2 = day_manage_keyboard(
+        on_date,
+        [ksenia, yulia],
+        current_id=yulia.id,
+        has_override=True,
+    )
+    texts2 = [btn.text for row in kb2.inline_keyboard for btn in row]
+    assert any("Убрать подмену" in (t or "") for t in texts2)
+
+    hub_kb = manage_hub_keyboard()
+    hub_texts = [btn.text for row in hub_kb.inline_keyboard for btn in row]
+    assert "📅 Открыть календарь" in hub_texts
+    assert "👤 Назначить дежурного на день" in hub_texts
+    assert "🔄 Поменять два дня местами" in hub_texts
+    assert "📐 Задать цикл 2/2 с даты" in hub_texts
+
+    empty_hub = manage_hub_keyboard(need_curators=True)
+    empty_texts = [btn.text for row in empty_hub.inline_keyboard for btn in row]
+    assert "👥 Сначала добавить кураторов" in empty_texts
+
+
 def test_override_persists_in_db(
     session: Session,
     seeded_cycle: ScheduleCycle,
